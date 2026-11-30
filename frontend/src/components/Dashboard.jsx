@@ -15,6 +15,7 @@ import {
   X,
 } from "lucide-react";
 import { getDashboardOverview, getIngestionRecord } from "../api";
+import { EmptyState, PageHeader, StatTile } from "./PageShell";
 import { formatBytes, formatDateTime, formatNumber, maskedSource } from "../lib/format";
 
 const EVENT_STATUS = {
@@ -155,7 +156,7 @@ function TrendChart({ rows }) {
   const summaryFor = (row) => `接收 ${formatNumber(row.received)}，入库 ${formatNumber(row.imported)}，重复 ${formatNumber(row.duplicate)}，忽略 ${formatNumber(row.ignored)}，失败 ${formatNumber(row.failed)}，待校验 ${formatNumber(row.pending)}`;
 
   if (!maxReceived) {
-    return <div className="dash-empty"><Activity size={20} /><span>所选区间还没有入库记录。</span></div>;
+    return <EmptyState compact icon={<Activity size={20} />} title="所选区间还没有入库记录" />;
   }
 
   return (
@@ -211,7 +212,7 @@ function MatchDonut({ media }) {
   const matched = Math.min(media.matched || 0, total);
   const review = Math.min(media.review || 0, Math.max(0, total - matched));
   const other = Math.max(0, total - matched - review);
-  if (!total) return <div className="dash-empty"><Film size={20} /><span>暂无作品数据。</span></div>;
+  if (!total) return <EmptyState compact icon={<Film size={20} />} title="暂无作品数据" />;
 
   const segments = [
     { key: "matched", label: "已匹配", value: matched, color: "var(--green)" },
@@ -274,7 +275,7 @@ function ProviderBreakdown({ sources, backlog, onOpenFailed }) {
             );
           })}
         </div>
-      ) : <div className="dash-empty"><Database size={20} /><span>还没有来源记录。</span></div>}
+      ) : <EmptyState compact icon={<Database size={20} />} title="还没有来源记录" />}
       <footer className="dash-panel-foot">
         <span><i className="dot-ok" />已校验 {formatNumber(backlog.checked_links)}</span>
         <span><i className="dot-bad" />失效 {formatNumber(backlog.invalid_links)}</span>
@@ -310,7 +311,7 @@ function ChannelsPanel({ channels, days }) {
             </div>
           ))}
         </div>
-      ) : <div className="dash-empty"><Link2 size={20} /><span>所选区间没有频道活动。</span></div>}
+      ) : <EmptyState compact icon={<Link2 size={20} />} title="所选区间没有频道活动" />}
     </section>
   );
 }
@@ -345,7 +346,7 @@ function RecentPanel({ recent, onSelect, onOpenAll }) {
             </button>
           ))}
         </div>
-      ) : <div className="dash-empty"><Clock3 size={20} /><span>还没有接收记录。</span></div>}
+      ) : <EmptyState compact icon={<Clock3 size={20} />} title="还没有接收记录" />}
     </section>
   );
 }
@@ -455,10 +456,8 @@ function RecordDetail({ record, onClose, onOpenImports }) {
 
 function DashboardSkeleton() {
   return (
-    <main className="dash-page" aria-busy="true" aria-label="仪表盘加载中">
-      <div className="dash-top">
-        <div><span className="dash-kicker">OVERVIEW</span><h1>仪表盘</h1><p>正在汇总本地入库与资源数据…</p></div>
-      </div>
+    <main className="page-shell dash-page" aria-busy="true" aria-label="仪表盘加载中">
+      <PageHeader title="仪表盘" />
       <div className="dash-hero-layout">
         <div className="dash-skeleton hero" />
         <div className="dash-kpis">
@@ -524,8 +523,8 @@ export default function Dashboard({ onPending, onReview, onResources, onImports 
   if (!data && loading) return <DashboardSkeleton />;
   if (!data && error) {
     return (
-      <main className="dash-page" aria-label="仪表盘">
-        <div className="dash-top"><div><span className="dash-kicker">OVERVIEW</span><h1>仪表盘</h1><p>无法读取仪表盘数据。</p></div></div>
+      <main className="page-shell dash-page" aria-label="仪表盘">
+        <PageHeader title="仪表盘" />
         <div className="dash-load-error" role="alert">
           <AlertTriangle size={20} />
           <div><strong>数据加载失败</strong><p>{error}</p></div>
@@ -548,27 +547,20 @@ export default function Dashboard({ onPending, onReview, onResources, onImports 
   const ratePercent = typeof today.success_rate === "number" ? Math.max(0, Math.min(100, today.success_rate * 100)) : 0;
 
   return (
-    <main className="dash-page" aria-label="仪表盘">
-      <header className="dash-top">
-        <div>
-          <span className="dash-kicker">OVERVIEW / 接入与资源</span>
-          <h1>仪表盘</h1>
-          <p>今日入库、链接校验与 TMDB 匹配，一屏掌握处理链路。</p>
-        </div>
-        <div className="dash-tools">
-          <span className="dash-updated">{updatedAt ? `更新于 ${clockLabel(updatedAt)}` : "尚未更新"}</span>
-          <label className="dash-auto">自动刷新
-            <select value={autoRefresh} onChange={(event) => setAutoRefresh(Number(event.target.value))}>
-              <option value={0}>关闭</option>
-              <option value={30}>30 秒</option>
-              <option value={60}>60 秒</option>
-            </select>
-          </label>
-          <button type="button" className="dash-icon-btn" onClick={() => load()} aria-label="立即刷新" title="立即刷新">
-            <RefreshCw size={15} className={refreshing ? "spin" : ""} />
-          </button>
-        </div>
-      </header>
+    <main className="page-shell dash-page" aria-label="仪表盘">
+      <PageHeader title="仪表盘">
+        <span className="dash-updated">{updatedAt ? `更新于 ${clockLabel(updatedAt)}` : "尚未更新"}</span>
+        <label className="dash-auto">自动刷新
+          <select value={autoRefresh} onChange={(event) => setAutoRefresh(Number(event.target.value))}>
+            <option value={0}>关闭</option>
+            <option value={30}>30 秒</option>
+            <option value={60}>60 秒</option>
+          </select>
+        </label>
+        <button type="button" className="dash-icon-btn" onClick={() => load()} aria-label="立即刷新" title="立即刷新">
+          <RefreshCw size={15} className={refreshing ? "spin" : ""} />
+        </button>
+      </PageHeader>
 
       {error ? <div className="dash-inline-error" role="alert"><AlertTriangle size={14} />{error}<button type="button" onClick={() => load()}>重试</button></div> : null}
 
@@ -610,21 +602,9 @@ export default function Dashboard({ onPending, onReview, onResources, onImports 
         </article>
 
         <div className="dash-kpis">
-          <button type="button" className="dash-kpi" onClick={onPending}>
-            <span className="dash-kpi-head"><span className="dash-kpi-icon amber"><Film size={16} /></span><span>待匹配作品</span><ChevronRight size={13} /></span>
-            <strong>{formatNumber(media.unmatched)}</strong>
-            <small>其中 {formatNumber(media.review)} 条待确认</small>
-          </button>
-          <button type="button" className="dash-kpi" onClick={onResources}>
-            <span className="dash-kpi-head"><span className="dash-kpi-icon green"><Link2 size={16} /></span><span>来源总量</span><ChevronRight size={13} /></span>
-            <strong>{formatNumber(sources.total)}</strong>
-            <small>今日 +{formatNumber(sources.added_today)} · {formatBytes(sources.bytes)}</small>
-          </button>
-          <button type="button" className="dash-kpi" onClick={() => onImports("failed")}>
-            <span className="dash-kpi-head"><span className="dash-kpi-icon coral"><AlertTriangle size={16} /></span><span>历史失败记录</span><ChevronRight size={13} /></span>
-            <strong>{formatNumber(backlog.failed_events)}</strong>
-            <small>失效链接 {formatNumber(backlog.invalid_links)} 条 · 点击排查</small>
-          </button>
+          <StatTile icon={<Film size={16} />} tone="amber" label="待匹配作品" value={formatNumber(media.unmatched)} note={`其中 ${formatNumber(media.review)} 条待确认`} onClick={onPending} />
+          <StatTile icon={<Link2 size={16} />} tone="green" label="来源总量" value={formatNumber(sources.total)} note={`今日 +${formatNumber(sources.added_today)} · ${formatBytes(sources.bytes)}`} onClick={onResources} />
+          <StatTile icon={<AlertTriangle size={16} />} tone="coral" label="历史失败记录" value={formatNumber(backlog.failed_events)} note={`失效链接 ${formatNumber(backlog.invalid_links)} 条`} onClick={() => onImports("failed")} />
         </div>
       </div>
 
