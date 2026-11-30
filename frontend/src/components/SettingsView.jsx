@@ -2,6 +2,7 @@ import { Check, CheckCircle2, CloudOff, Copy, Database, KeyRound, RefreshCw, Shi
 import { useEffect, useState } from "react";
 import { formatNumber } from "../lib/format";
 import { getIngestionConfig, saveIngestionConfig } from "../api";
+import { PageHeader } from "./PageShell";
 
 
 export default function SettingsView({ config, stats }) {
@@ -16,7 +17,9 @@ export default function SettingsView({ config, stats }) {
   const save = async () => { setSaving(true); setMessage(""); try { await saveIngestionConfig(apiKey.trim()); setIngestion({ configured: true, source: "file" }); setRevealed(apiKey.trim()); setApiKey(""); setMessage("已保存。请立即复制并保存此 Key，页面不会再次回显完整内容。"); } catch (error) { setMessage(error.message); } finally { setSaving(false); } };
   const copy = async () => { if (!revealed) return; await navigator.clipboard.writeText(revealed); setCopied(true); };
   return (
-    <main className="page-view settings-view">
+    <main className="page-shell page-view settings-page">
+      <PageHeader title="设置" />
+      <div className="settings-view">
       <section className="settings-section">
         <div className="settings-heading"><KeyRound size={20} /><div><h2>TMDB 连接</h2><span>外部元数据提供方</span></div></div>
         <div className={`connection-row ${config?.tmdb_configured ? "ok" : "missing"}`}>
@@ -46,6 +49,7 @@ export default function SettingsView({ config, stats }) {
           <div><dt>导入批次</dt><dd>{formatNumber(stats?.imports)}</dd></div>
         </dl>
       </section>
+      </div>
     </main>
   );
 }

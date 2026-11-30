@@ -743,7 +743,7 @@ export default function App() {
         onManualImport={() => setManualImportOpen(true)}
       />
       <div className={`app-main ${view === "resources" ? "app-main-resources" : ["library", "movies", "tv"].includes(view) ? "app-main-library" : ""}`}>
-        {!["library", "movies", "tv", "resources", "pending", "dashboard", "imports"].includes(view) && <Topbar
+        {!["library", "movies", "tv", "resources", "pending", "dashboard", "imports", "settings"].includes(view) && <Topbar
           view={view}
           search={search}
           onSearch={handleSearch}

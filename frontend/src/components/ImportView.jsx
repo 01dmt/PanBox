@@ -21,6 +21,7 @@ import {
 } from "lucide-react";
 import { getIngestionRecord, getIngestionRecords, importText, reprocessIgnoredIngestion, retryFailedIngestions, retryIngestionRecord } from "../api";
 import { formatDateTime, formatNumber } from "../lib/format";
+import { EmptyState, PageHeader, StatTile } from "./PageShell";
 
 const SOURCE_LABELS = { telegram: "Telegram", discord: "Discord", webhook: "Webhook" };
 const INGESTION_STATUS_LABELS = {
@@ -320,50 +321,29 @@ export default function ImportView({ onImported, manualOpen, onCloseManual, init
   const recordMessageUrl = selectedRecord ? safeHttpUrl(selectedRecord.message_url) : "";
 
   return (
-    <main className="page-view import-view">
+    <main className="page-shell page-view import-view">
       <div className="ingestion-page">
-        <section className="ingestion-hero" aria-labelledby="ingestion-title">
-          <div className="ingestion-hero-copy">
-            <span className="ingestion-eyebrow"><RadioTower size={13} aria-hidden="true" />Ingestion log</span>
-            <h1 id="ingestion-title">入库记录</h1>
-            <p>追踪外部频道消息的接收、解析、链接校验与最终入库状态，点击任意记录可以查看完整原始消息。</p>
-            <div className="ingestion-hero-actions">
-              <button type="button" className="ingestion-action-button" onClick={retryFailed} disabled={retrying}>
-                {retrying ? <LoaderCircle size={15} className="spin" /> : <RefreshCw size={15} />}
-                {retrying ? "提交中…" : "重试失败记录"}
-              </button>
-              <button type="button" className="ingestion-action-button" onClick={reprocessIgnored} disabled={reprocessing}>
-                {reprocessing ? <LoaderCircle size={15} className="spin" /> : <Sparkles size={15} />}
-                {reprocessing ? "识别中…" : "重新识别未识别媒体"}
-              </button>
-            </div>
-            {reprocessNotice ? (
-              <span className={`ingestion-notice ingestion-notice--${reprocessNotice.tone}`} role="status" aria-live="polite">
-                {reprocessNotice.tone === "progress" ? <LoaderCircle size={13} className="spin" /> : reprocessNotice.tone === "error" ? <X size={13} /> : <CheckCircle2 size={13} />}
-                {reprocessNotice.text}
-              </span>
-            ) : null}
-          </div>
+        <PageHeader title="入库记录">
+          <button type="button" className="page-btn" onClick={retryFailed} disabled={retrying}>
+            {retrying ? <LoaderCircle size={15} className="spin" /> : <RefreshCw size={15} />}
+            {retrying ? "提交中…" : "重试失败记录"}
+          </button>
+          <button type="button" className="page-btn" onClick={reprocessIgnored} disabled={reprocessing}>
+            {reprocessing ? <LoaderCircle size={15} className="spin" /> : <Sparkles size={15} />}
+            {reprocessing ? "识别中…" : "重新识别未识别媒体"}
+          </button>
+        </PageHeader>
+        {reprocessNotice ? (
+          <span className={`ingestion-notice ingestion-notice--${reprocessNotice.tone}`} role="status" aria-live="polite">
+            {reprocessNotice.tone === "progress" ? <LoaderCircle size={13} className="spin" /> : reprocessNotice.tone === "error" ? <X size={13} /> : <CheckCircle2 size={13} />}
+            {reprocessNotice.text}
+          </span>
+        ) : null}
 
-          <div className="ingestion-hero-stats">
-            <article className="ingestion-stat ingestion-stat--primary">
-              <span className="ingestion-stat-icon"><History size={18} /></span>
-              <div className="ingestion-stat-body">
-                <span className="ingestion-stat-label">今日入库</span>
-                <strong>{formatNumber(todayCount)}</strong>
-                <small>条消息</small>
-              </div>
-            </article>
-            <article className="ingestion-stat">
-              <span className="ingestion-stat-icon"><ListFilter size={18} /></span>
-              <div className="ingestion-stat-body">
-                <span className="ingestion-stat-label">{displayLabel}</span>
-                <strong>{formatNumber(records.length)}</strong>
-                <small>{search ? "条匹配记录" : statusFilter === "all" ? "条近期记录" : "条筛选记录"}</small>
-              </div>
-            </article>
-          </div>
-        </section>
+        <div className="stat-row">
+          <StatTile icon={<History size={16} />} label="今日入库" value={formatNumber(todayCount)} note="条消息" />
+          <StatTile icon={<ListFilter size={16} />} tone="green" label={displayLabel} value={formatNumber(records.length)} note={search ? "条匹配记录" : statusFilter === "all" ? "条近期记录" : "条筛选记录"} />
+        </div>
 
         {recordsError ? (
           <div className="ingestion-error" role="alert">
@@ -473,18 +453,12 @@ export default function ImportView({ onImported, manualOpen, onCloseManual, init
             })}
 
             {!records.length && recordsLoading ? (
-              <div className="ingestion-empty ingestion-empty--loading">
-                <LoaderCircle size={22} className="spin" />
-                <strong>正在加载入库记录</strong>
-              </div>
+              <EmptyState icon={<LoaderCircle size={22} className="spin" />} title="正在加载入库记录" />
             ) : null}
             {!records.length && !recordsLoading && !recordsError ? (
-              <div className="ingestion-empty">
-                <span className="ingestion-empty-icon"><Inbox size={22} /></span>
-                <strong>{filtered ? "没有符合条件的入库记录" : "还没有入库记录"}</strong>
-                <p>{filtered ? "换一个关键词或状态再试试。" : "频道消息入库后，会按接收时间显示在这里。"}</p>
-                {filtered ? <button type="button" onClick={resetFilters}>清除筛选</button> : null}
-              </div>
+              <EmptyState icon={<Inbox size={22} />} title={filtered ? "没有符合条件的入库记录" : "还没有入库记录"}>
+                {filtered ? <button type="button" className="page-btn" onClick={resetFilters}>清除筛选</button> : null}
+              </EmptyState>
             ) : null}
           </div>
 
