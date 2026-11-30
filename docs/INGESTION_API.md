@@ -178,6 +178,8 @@ Content-Type: application/json
 
 同一去重键的新正文不会覆盖原记录，也不会重新处理。需要处理消息编辑版本时，发送方可使用版本化 ID，例如 `telegram:channel:456:edit:2`。这会创建新的接收记录，已有资源仍按来源规则去重。
 
+例外：既有记录停在 `queued` 且超过 10 分钟仍未处理完（处理中途服务重启），重复推送会让它接着处理，返回的 `status` 仍是 `queued`、`duplicate: true`；即使不重推，后台也会自动接管这类记录。
+
 注意：`duplicate: true` 表示**接收事件已存在**；事件的 `status: duplicate` 表示**此次导入没有新增来源**，两者不是一回事。
 
 ## 5. 查询处理结果

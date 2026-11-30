@@ -11,7 +11,7 @@ from urllib.error import HTTPError
 from backend.repository import get_media, import_content, link_tmdb, list_media
 from backend.schema import connect
 from backend.share115 import CANCELLED_ERRNO, INVALID_LINK_ERRNO, Share115Client, Share115Error, ShareRequestGate, enrich_media_share_sources
-from backend.share_audit import audit_path, audit_share_links, audit_status, pause_audit
+from backend.share_audit import audit_path, audit_share_links, audit_status, pause_audit, prune_audit_backups
 
 
 class ShareRequestGateTests(unittest.TestCase):
@@ -111,6 +111,57 @@ class ShareRequestGateTests(unittest.TestCase):
                 Share115Client(gate=self.gate).probe_share("https://115.com/s/example")
             self.assertTrue(error.exception.risk_control)
         self.assertEqual(json.loads(self.path.read_text())["last_error_errno"], 911)
+
+
+class ShareGateRecoveryTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.path = Path(self.directory.name) / "gate.json"
+        self.gate = ShareRequestGate(self.path)
+
+    def test_status_reports_pause_and_resume_clears_it(self):
+        self.assertEqual(self.gate.status(), {"paused": False})
+        with self.assertRaises(Share115Error):
+            with self.gate.request():
+                raise Share115Error("访问受限", 990001, risk_control=True)
+        status = self.gate.status()
+        self.assertEqual((status["paused"], status["reason"], status["last_error_errno"]), (True, "access_restriction", 990001))
+        self.assertIsNotNone(status["paused_at"])
+
+        with patch("backend.share115.time.time", return_value=1000):
+            self.assertEqual(self.gate.resume(), {"paused": False})
+        # 恢复后的第一次请求仍要等满一个间隔，不会立刻连发。
+        self.assertEqual(json.loads(self.path.read_text(encoding="utf-8"))["next_at"], 1005)
+        with patch("backend.share115.time.time", return_value=1010), patch("backend.share115.time.sleep") as sleep:
+            with self.gate.request():
+                pass
+            sleep.assert_not_called()
+
+    def test_resume_repairs_an_unreadable_state_file(self):
+        self.path.write_text("{broken", encoding="utf-8")
+        self.assertEqual(self.gate.status()["reason"], "state_unreadable")
+        self.assertEqual(self.gate.resume(), {"paused": False})
+        with patch("backend.share115.time.sleep"):
+            with self.gate.request():
+                pass
+
+
+class AuditBackupRetentionTests(unittest.TestCase):
+    def test_only_the_three_newest_audit_backups_are_kept(self):
+        with tempfile.TemporaryDirectory() as directory:
+            db_path = Path(directory) / "media.db"
+            for stamp in (100, 200, 300, 400, 500):
+                (Path(directory) / f"media-before-share-audit-{stamp}.db").write_text("backup", encoding="utf-8")
+            unrelated = [Path(directory) / "media.db", Path(directory) / "media-before-share-audit-notes.db", Path(directory) / "other-before-share-audit-50.db"]
+            for path in unrelated:
+                path.write_text("keep", encoding="utf-8")
+
+            self.assertEqual(prune_audit_backups(db_path), 2)
+
+            remaining = sorted(path.name for path in Path(directory).glob("media-before-share-audit-[0-9]*.db"))
+            self.assertEqual(remaining, [f"media-before-share-audit-{stamp}.db" for stamp in (300, 400, 500)])
+            self.assertTrue(all(path.exists() for path in unrelated))
 
 
 class ShareAuditTests(unittest.TestCase):

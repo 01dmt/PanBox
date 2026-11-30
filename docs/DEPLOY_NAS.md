@@ -19,7 +19,7 @@
 - 容器名 `panbox`，`restart: unless-stopped`，端口 `8088:8088`，日志按 10MB × 3 轮转。
 - 容器以 UID/GID `1000` 运行，`data/` 必须对该 UID 可写。
 - `compose.yaml` 把 `./data` 挂到 `/app/data`，数据库路径固定为 `/app/data/media.db`。
-- 设置接口默认只允许回环地址；NAS 局域网访问由 `.env` 的 `MEDIA_ADMIN_NETWORKS` 放行，例如 `127.0.0.1/32,::1/128,10.10.10.0/24`。该白名单只作用于 `/api/v1/settings/ingestion`。
+- 管理界面用到的全部读写接口默认只允许回环地址；NAS 局域网访问由 `.env` 的 `MEDIA_ADMIN_NETWORKS` 放行，例如 `127.0.0.1/32,::1/128,10.10.10.0/24`。白名单作用于 `/api/` 下除 `/api/health`、消息推送 `/api/v1/ingestion/messages*` 和对外查询 `/api/media/tmdb/{id}/resources` 以外的全部接口；后两类只认各自的 Key，不看来源 IP。白名单外的设备能打开页面外壳，但读不到任何数据。
 
 ## 2. 首次部署（不含数据）
 
@@ -219,7 +219,8 @@ Mac 上的原库和旧备份保持不动。NAS 验证失败时：
 | --- | --- |
 | 容器反复重启 | `docker logs --tail 200 panbox`；多为 `.env` 缺失、数据库权限或端口占用 |
 | 数据库 `unable to open database file` | `ls -ln /mnt/user/appdata/panbox/data`，确保 UID/GID 1000 可写 |
-| 设置页 403 | `.env` 的 `MEDIA_ADMIN_NETWORKS` 是否包含客户端网段；修改后 `docker compose up -d` 重建容器 |
+| 页面打开但没有数据、接口 403 | `.env` 的 `MEDIA_ADMIN_NETWORKS` 是否包含客户端网段（容器内看到的客户端地址以 `docker logs panbox` 的访问日志为准）；修改后 `docker compose up -d` 重建容器 |
+| 115 来源长期停在「等待链接校验」 | 「入库记录」页是否显示「115 访问已暂停」；确认访问限制已处理后点「恢复访问」，或 `docker exec panbox python app.py resume-115` |
 | 端口冲突 | `ss -ltnp \| grep 8088`，确认没有其他服务占用 |
 | 页面空白或 404 | 镜像构建阶段前端是否成功；`docker exec panbox ls /app/frontend/dist` |
 | 时间统计偏移 | compose 已设置 `TZ=Asia/Shanghai`，检查容器内 `date` |
@@ -230,4 +231,4 @@ Mac 上的原库和旧备份保持不动。NAS 验证失败时：
 - `.env`、`ingestion-config.json` 不进 Git、不进镜像；NAS 上权限 600。
 - 容器非 root 运行，只挂载 `data/`，未开启 privileged。
 - 服务目前只面向局域网，没有公网暴露和 HTTPS。若以后加反向代理，必须在代理层增加认证和 TLS，并重新评估 `MEDIA_ADMIN_NETWORKS`。
-- 设置接口白名单只放行管理网段，不应扩大到 `0.0.0.0/0`。
+- 管理接口白名单只放行管理网段，不应扩大到 `0.0.0.0/0`；白名单内的浏览器从其他网站发起的跨站请求同样会被拒绝。

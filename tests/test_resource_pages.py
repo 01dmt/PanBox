@@ -48,6 +48,29 @@ class ResourcePageTests(unittest.TestCase):
         self.assertIn("👤 本田瞳\ned2k://|file|x.zip", expanded)
         self.assertNotIn("📺 本田瞳\ned2k://|file|x.zip", expanded)
 
+    def test_keeps_123_and_guangya_links_found_on_a_page(self) -> None:
+        html = (
+            "<html><head><meta property='og:title' content='某剧'></head><body>"
+            "<a href='https://www.123865.com/s/abc-123?pwd=1a2b'>123</a>"
+            "<a href='https://guangyapan.com/s/xyz789?pwd=9z8y'>光鸭</a>"
+            "<a href='https://example.com/s/ignored'>广告</a></body></html>"
+        ).encode()
+        with patch("backend.resource_pages.urlopen", return_value=_Response(html)):
+            expanded = expand_resource_pages("📎 查看资源 https://telegra.ph/show-01-01")
+
+        self.assertIn("https://www.123865.com/s/abc-123?pwd=1a2b", expanded)
+        self.assertIn("https://guangyapan.com/s/xyz789?pwd=9z8y", expanded)
+        self.assertNotIn("example.com", expanded)
+        self.assertEqual(expanded.failed_urls, ())
+
+    def test_reports_pages_that_could_not_be_fetched(self) -> None:
+        message = "📎 查看资源 https://telegra.ph/down-01-01"
+        with patch("backend.resource_pages.urlopen", side_effect=OSError("network down")):
+            expanded = expand_resource_pages(message)
+
+        self.assertEqual(expanded, message)
+        self.assertEqual(expanded.failed_urls, ("https://telegra.ph/down-01-01",))
+
 
 if __name__ == "__main__":
     unittest.main()

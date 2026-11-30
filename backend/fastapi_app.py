@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import hmac
 import mimetypes
 import os
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import unquote
@@ -11,18 +13,18 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 
 from . import ingestion
-from .admin_access import is_admin_client, parse_admin_networks
+from .admin_access import admin_denial, is_admin_client, parse_admin_networks
 from .ingestion_config import INGESTION_CONFIG_PATH, read_ingestion_key, save_ingestion_key
 from .repository import (
-    delete_candidate, get_dashboard_overview, get_media, get_media_by_tmdb_id, get_media_filters, get_series, get_stats,
+    AmbiguousTmdbId, delete_candidate, get_dashboard_overview, get_media, get_media_by_tmdb_id, get_media_filters, get_series, get_stats,
     import_content, link_tmdb, list_imports, list_ingestion_records, list_media, list_series, unlink_tmdb,
     update_media_fields,
 )
 from .resources import check_resource, get_resource, get_resource_filters, list_resources, update_resource
 from .schema import ROOT_DIR, init_db, resolve_db_path
-from .share115 import Share115Error
+from .share115 import Share115Error, ShareRequestGate
 from .share_audit import audit_status, pause_audit
-from .tmdb import TmdbClient, TmdbError, bulk_match, ensure_tmdb_seasons, search_media
+from .tmdb import TmdbClient, TmdbError, bulk_match_status, ensure_tmdb_seasons, search_media, start_bulk_match
 from .telegram_avatar import AVATAR_CACHE_DIR, cache_channel_avatar, normalize_channel_username
 
 DIST_DIR = ROOT_DIR / "frontend" / "dist"
@@ -33,11 +35,27 @@ def create_app(db_path=None, static_dir=None) -> FastAPI:
     static_root = Path(static_dir).resolve() if static_dir else DIST_DIR.resolve()
     admin_networks = parse_admin_networks()
     init_db(database)
-    ingestion.start_validation_worker(database)
-    app = FastAPI(title="PanBox API", version="1.0", docs_url="/api/docs", redoc_url=None)
+
+    @asynccontextmanager
+    async def lifespan(_: FastAPI):
+        # 后台重试线程只在真正对外服务时启动；仅创建应用对象（测试、命令行导入模块）不启动。
+        ingestion.start_validation_worker(database)
+        yield
+
+    app = FastAPI(title="PanBox API", version="1.0", docs_url="/api/docs", redoc_url=None, lifespan=lifespan)
     app.state.db_path = database
     app.state.static_dir = static_root
     app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["GET", "POST", "PATCH", "OPTIONS"], allow_headers=["*"])
+
+    @app.middleware("http")
+    async def admin_gate(request: Request, call_next):
+        # 除健康检查和两类凭 Key 的接口外，全部读写接口只对管理网段开放，且不接受跨站请求。
+        reason = admin_denial(
+            request.url.path, request.client.host if request.client else "", request.headers.get, admin_networks,
+        )
+        if reason:
+            return JSONResponse({"error": reason, "detail": reason}, status_code=403)
+        return await call_next(request)
 
     @app.exception_handler(ValueError)
     async def value_error(_: Request, exc: ValueError):
@@ -53,7 +71,7 @@ def create_app(db_path=None, static_dir=None) -> FastAPI:
         expected = os.getenv("MEDIA_API_KEY", "")
         if not expected:
             raise HTTPException(503, "公共资源接口尚未配置 MEDIA_API_KEY。")
-        if not key or key != expected:
+        if not key or not hmac.compare_digest(key.encode(), expected.encode()):
             raise HTTPException(401, "需要有效的 API Key。")
 
     def _local_only(request: Request):
@@ -65,7 +83,7 @@ def create_app(db_path=None, static_dir=None) -> FastAPI:
         expected, _ = read_ingestion_key(INGESTION_CONFIG_PATH)
         if not expected:
             raise HTTPException(503, "接收接口尚未配置 INGESTION_API_KEY。")
-        if authorization != f"Bearer {expected}":
+        if not hmac.compare_digest((authorization or "").encode(), f"Bearer {expected}".encode()):
             raise HTTPException(401, "需要有效的接入凭据。")
 
     @app.get("/api/health")
@@ -113,6 +131,12 @@ def create_app(db_path=None, static_dir=None) -> FastAPI:
 
     @app.get("/api/share-audit")
     def share_status(): return audit_status(db())
+
+    @app.get("/api/share-gate")
+    def share_gate(): return ShareRequestGate().status()
+
+    @app.post("/api/share-gate/resume")
+    def share_gate_resume(): return ShareRequestGate().resume()
 
     @app.get("/api/imports")
     def imports(limit: int = Query(50, ge=1, le=250)): return {"items": list_imports(limit, db())}
@@ -231,9 +255,12 @@ def create_app(db_path=None, static_dir=None) -> FastAPI:
         return item
 
     @app.get("/api/media/tmdb/{tmdb_id}/resources")
-    def public_resources(tmdb_id: int, x_api_key: Optional[str] = Header(None)):
+    def public_resources(tmdb_id: int, type: Optional[str] = None, x_api_key: Optional[str] = Header(None)):
         require_media_key(x_api_key)
-        item = get_media_by_tmdb_id(tmdb_id, db())
+        try:
+            item = get_media_by_tmdb_id(tmdb_id, db(), type)
+        except AmbiguousTmdbId as exc:
+            raise HTTPException(409, str(exc)) from exc
         if not item: raise HTTPException(404, "未找到对应 TMDB ID 的媒体或本地资源。")
         return {"media": {key: value for key, value in item.items() if key != "sources"}, "resources": item["sources"]}
 
@@ -246,7 +273,12 @@ def create_app(db_path=None, static_dir=None) -> FastAPI:
         return result
 
     @app.post("/api/tmdb/sync")
-    def tmdb_sync(body: dict[str, Any]): return bulk_match(min(max(int(body.get("limit") or 20), 1), 100), db_path=db())
+    def tmdb_sync(body: dict[str, Any]):
+        # 后台执行并立即返回进度；前端轮询 GET /api/tmdb/sync 直到 running 为 false。
+        return start_bulk_match(min(max(int(body.get("limit") or 20), 1), 100), db_path=db())
+
+    @app.get("/api/tmdb/sync")
+    def tmdb_sync_status(): return bulk_match_status(db())
 
     @app.post("/api/share-audit/pause")
     def pause(): pause_audit(db()); return audit_status(db())
@@ -306,4 +338,11 @@ def create_app(db_path=None, static_dir=None) -> FastAPI:
     return app
 
 
-app = create_app()
+def __getattr__(name: str):
+    # `backend.fastapi_app:app` 仍可用，但改为首次访问时才创建：导入本模块（任何命令行
+    # 子命令都会导入）不再顺带建库、起后台线程。
+    if name == "app":
+        instance = create_app()
+        globals()["app"] = instance
+        return instance
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

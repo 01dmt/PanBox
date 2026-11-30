@@ -64,6 +64,49 @@ class ShareRequestGate:
         self.path = path or ROOT_DIR / "data" / "share115-request-gate.json"
         self.interval = max(5.0, interval)
 
+    def status(self) -> dict[str, Any]:
+        """读取闸门是否处于暂停；不占请求名额，也不等待正在进行的请求。"""
+        try:
+            with self.path.open("r", encoding="utf-8") as file:
+                try:
+                    fcntl.flock(file, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    # 有请求正持有闸门：暂停状态下请求会立刻被拒绝、不会持锁，所以此刻没有暂停。
+                    return {"paused": False}
+                raw = file.read()
+        except OSError:
+            return {"paused": False}
+        try:
+            state = json.loads(raw) if raw else {}
+            if not isinstance(state, dict):
+                raise ValueError("invalid gate state")
+            float(state.get("next_at", 0))
+        except (ValueError, TypeError):
+            return {"paused": True, "reason": "state_unreadable", "paused_at": None, "last_error_errno": None}
+        if not state.get("paused"):
+            return {"paused": False}
+        return {
+            "paused": True,
+            "reason": state.get("reason"),
+            "paused_at": state.get("paused_at"),
+            "last_error_errno": state.get("last_error_errno"),
+        }
+
+    def resume(self) -> dict[str, Any]:
+        """人工确认后解除暂停（状态文件损坏时一并重置）。
+
+        解除后的第一次请求仍要等满一个间隔，不会因为恢复而立刻连发。
+        """
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with self.path.open("a+", encoding="utf-8") as file:
+            fcntl.flock(file, fcntl.LOCK_EX)
+            now = utc_now()
+            file.seek(0)
+            file.truncate()
+            json.dump({"next_at": time.time() + self.interval, "updated_at": now, "resumed_at": now}, file)
+            file.flush()
+        return self.status()
+
     @contextmanager
     def request(self):
         self.path.parent.mkdir(parents=True, exist_ok=True)

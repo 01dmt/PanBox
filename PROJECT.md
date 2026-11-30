@@ -39,7 +39,7 @@ PanBox 是本地优先的影视资料库，用于接收外部频道转发的资�
 | 数据库 | SQLite，启用 WAL 和外键；默认路径 `data/media.db` |
 | 外部服务 | TMDB API、IMDb 公共检索、115 公开分享页、Telegram 公开频道预览页 |
 | 测试 | Python `unittest`；前端使用 Vite production build 验证 |
-| 运行模式 | 默认单 Uvicorn worker；入库处理在后台线程中执行，避免阻塞 202 接收响应 |
+| 运行模式 | 默认单 Uvicorn worker；入库处理在后台线程中执行，避免阻塞 202 接收响应。后台重试线程只随服务启动（FastAPI lifespan / 旧版 `serve`），命令行子命令和仅创建应用对象都不会启动它，也不会顺带建库 |
 | 部署 | 正式环境为 Unraid/NAS 上的 Docker Compose；镜像内多阶段构建前端，运行时使用非 root UID 1000 |
 
 唯一推荐入口：
@@ -54,7 +54,7 @@ PanBox 是本地优先的影视资料库，用于接收外部频道转发的资�
 
 正式环境运行在 Unraid NAS 的 Docker Compose 中：代码位于 `/mnt/user/appdata/panbox/app`，数据库与凭证位于 `/mnt/user/appdata/panbox/data`，容器名 `panbox`，对外端口 `8088`。`compose.yaml` 使用相对 `./data` 挂载，镜像只包含代码与前端构建产物，不包含数据库和 `.env`。根目录 `scripts/deploy-nas.sh` 负责同步代码、构建镜像并滚动重启；首次迁移、备份和回滚步骤见 [`docs/DEPLOY_NAS.md`](./docs/DEPLOY_NAS.md)。
 
-管理接口（接入 Key 设置）默认只允许回环地址，NAS 局域网访问需在 `.env` 中用 `MEDIA_ADMIN_NETWORKS` 追加管理网段；该变量只影响两个设置接口，不放宽入库 Webhook 和公共查询 API 的 Key 校验。
+管理界面用到的全部读写接口默认只允许回环地址，NAS 局域网访问需在 `.env` 中用 `MEDIA_ADMIN_NETWORKS` 追加管理网段。门禁规则集中在 `backend/admin_access.py`，FastAPI 与旧版 `server.py` 共用：`/api/` 下除 `/api/health`、消息推送 `/api/v1/ingestion/messages*` 和对外查询 `/api/media/tmdb/{id}/resources` 以外的接口都要求客户端在白名单内，并拒绝浏览器从其他网站发起的跨站请求（`Sec-Fetch-Site`，缺失时比较 `Origin` 与 `Host`）；后两类接口只认各自的 Key，不看来源 IP。新增管理接口不需要单独加校验，新增「凭 Key 对外」的接口必须登记到 `admin_access.py` 的公开路径规则并自带 Key 校验。静态页面本身不含数据，不拦。
 
 后端依赖方向必须保持单向：HTTP/API 层 → 业务服务 → repository/schema；解析器、外部客户端和缓存模块不得反向依赖前端或 HTTP handler。数据库写入集中在 `repository.py`、`ingestion.py` 和对应业务模块，不在路由中拼接 SQL 业务逻辑。
 
@@ -69,7 +69,7 @@ FastAPI 路由只在没有阻塞 I/O 时使用 `async def`；SQLite 查询、文
 ├── compose.yaml                 # NAS/Unraid 容器编排
 ├── backend/
 │   ├── fastapi_app.py           # 主 FastAPI 路由和静态文件服务
-│   ├── admin_access.py          # 设置接口管理网段白名单
+│   ├── admin_access.py          # 管理接口门禁：管理网段白名单 + 拒绝跨站请求（新旧服务共用）
 │   ├── server.py                # 旧版标准库 HTTP 兼容服务
 │   ├── schema.py                # SQLite schema、迁移、连接
 │   ├── repository.py            # 作品、来源、入库记录和统计的持久化
@@ -156,6 +156,14 @@ FastAPI 路由只在没有阻塞 I/O 时使用 `async def`；SQLite 查询、文
 4. 更新事件为 `imported`、`duplicate`、`pending_validation`、`ignored` 或 `failed`。
 5. 尝试获取频道头像，再对涉及的媒体执行 TMDB 自动匹配。
 
+中断与重试的约定：
+
+- 处理线程是进程内守护线程。事件停在 `queued` 超过 10 分钟且本进程没有线程在处理时，后台线程会自动接管重新处理；发送方按同一 `event_id` 重投这类记录也会触发接管，而不是只回放「排队中」。`ingestion_links.status='validated'`（已校验、尚未写入作品库）被打断时同样由重试队列接着处理。
+- 事件状态按该事件**全部链接**的最新状态判定：有待校验的为 `pending_validation`；有失效链接但至少一条已入库/重复的仍是 `imported`（`error` 记录失效原因）；写入作品库失败的链接为 `error` 并保留原因。
+- 待校验重试需要从原文（含资源页）重新解析出该链接；这一轮解析不出来（资源页暂时不可访问、解析规则变化）同样计一次尝试并退避，到上限转 `error`，不会无限重抓。挑选到期事件时先排除正在处理的，再截取名额。
+- 「重新识别」（`reprocess_ignored`）只处理 `ignored` 事件和「显示已处理却没挂到作品」的链接，按最久没处理过的优先；已判定失效的链接不再探测，已入库且来源仍在的链接不再访问网盘。失效/出错链接的重验走单条或批量「重试」。
+- `init_db` 的完整迁移检查每个进程对同一数据库文件只做一次（`schema.ensure_db`）；入库、导入等热路径不得直接调用 `init_db`。
+
 事件状态只表示接收和来源导入状态；影视识别状态看 `media_items.tmdb_status`：`pending`、`review`、`matched`、`not_found` 或 `error`。
 
 入库记录查询：`GET /api/ingestion/records?limit=100`。返回今日入库数量，以及频道、渠道、头像、入库媒体和事件状态，供“入库记录”页面使用。
@@ -164,7 +172,7 @@ FastAPI 路由只在没有阻塞 I/O 时使用 `async def`；SQLite 查询、文
 
 `app.py import-telegram <导出目录> --channel <用户名>` 把 Telegram 桌面版导出的频道记录逐条送入上面的入库链路，写入完整入库记录（频道、消息链接、原文），而不只是来源清单。
 
-- 事件 ID 为 `telegram:<频道ID>:<消息ID>:v1`，频道 ID 从既有入库记录复用，与 webhook 事件共用同一去重键；导入前再按 (service, 频道用户名, 消息 ID) 跳过已入库消息，但状态还是 `queued` 的半截记录（上次导入被打断）不算已入库，会重新送入链路补完。`--limit` 只统计本次真正处理的消息数，因此可以反复分批推进。
+- 事件 ID 为 `telegram:<频道ID>:<消息ID>:v1`，频道 ID 从既有入库记录复用，与 webhook 事件共用同一去重键；导入前再按 (service, 频道用户名, 消息 ID) 跳过已入库消息，但状态还是 `queued` 的半截记录（上次导入被打断）不算已入库，会重新送入链路在原记录上就地补完（`receive(..., resume_queued=True)`），不删除记录——服务进程可能正在处理同频道刚推送的 `queued` 消息。`--limit` 只统计本次真正处理的消息数，因此可以反复分批推进。
 - 解析层只保留 `.text` 正文：锚点按 `href` 还原（可见文字常是「点击查看」），空 `href` 的话题标签保留文字，图片占位、表情回应和转发时间戳不进正文；机器人按钮里入库用得上的资源页与直链链接补到正文末尾，广告链接不补。
 - 纯图片消息导出后没有正文，统计为「无正文」并跳过；既无直链也无资源页的消息保留为 `ignored` 记录。
 - 导入用有界线程池驱动同步模式的 `receive`（`background=False`），不会为每条消息各开一个线程；115 请求闸门仍按全局节奏生效，5 秒/次是风控保护线，不得为提速压低间隔或多进程并跑。`--no-tmdb` 让导入跳过 TMDB 自动匹配（作品留 `pending`），大批量导入后用 `app.py match` 统一补。大批量导入先 `--dry-run` 估算网络量，再分批执行，详见 `docs/TELEGRAM_EXPORT_IMPORT.md`。
@@ -195,7 +203,7 @@ FastAPI 路由只在没有阻塞 I/O 时使用 `async def`；SQLite 查询、文
 - 原文给出的显式 ID 优先于搜索评分：显式候选即使年份对不上也保留在候选列表里（年份冲突只阻止自动关联），同名条目评分打平时以显式 ID 为准自动关联。
 - 画质与技术关键词（分辨率、`Dolby Vision`/HDR、`WEB-DL`/`蓝光原盘`/`REMUX`、`H.265`、`DDP5.1`/`Atmos`、`60fps` 等）提取后缓存到 `metadata.quality_tags`，并在资源库详情的“技术标签”中展示。未写分辨率时按载体补分级：`UHD`/`4K` → `2160P`，`蓝光`/`原盘`/`REMUX` → `1080P`（蓝光原生分辨率）；`超高清` 这类宣传词只作为标签，不猜分级。
 - 集数只在完全没有季集标记时才启用备用方案：识别紧跟片名年份之后的纯数字区间（`兰香如故 (2026) 1-41` → `S01E01-E41`），区间不在年份之后或已有季集标记时不生效，避免与日期、体积、分辨率混淆。
-- `telegra.ph` 的“查看资源”链接会抓取页面中的 115/123/光鸭/ED2K 来源；页面标题用于归并同页资源，原始转发正文仍保存在 `ingestion_events.raw_text`。
+- `telegra.ph` 的“查看资源”链接会抓取页面中的 115/123/光鸭/ED2K 来源（识别规则复用解析器的 `SHARE_URL_RE`，不另写一套）；页面标题用于归并同页资源，原始转发正文仍保存在 `ingestion_events.raw_text`。资源页抓取失败且消息里没有其他来源时，事件记为 `ignored` 并写明「资源页暂时无法访问」，之后可用「重新识别」补回。
 - 标题前缀 `📺`、`🎥`、`🎬` 只用于清洗和展示，**不再用于判断电影或剧集**：频道经常给所有投稿统一加同一个图标，不能据此确定媒体类型。媒体类型只由内容结构决定，且类型证据只看标题行、不读剧情简介（电影《人类清除计划》的简介提到同名电视剧，不能据此判成剧集）——`S01E02`、`EP06`、`全25集`、`全集`、`第N季`、`第N集`、`更新至04集`、`更至EP06`、`剧集`/`综艺`等线索为剧集，明确的“电影”/“剧场版”文本为电影，其余保持 `unknown` 交给 TMDB 搜索与人工审核；显式 TMDB 链接给出的类型仍然优先。同时出现集数/季数和“电影/剧场版”时保留 `unknown`，不猜。`season=1` 单独出现不能证明是剧集：它可能只是旧解析器的合成值，只有明确季号或集数字段才作为强证据。`👤` 仍识别人物并缓存生日、出生地、代表作；`🗂` 仍识别为系列并缓存“包含影片”。人物和系列不进入 TMDB 自动刮削。
 - 同名剧集在 TMDB 有多个条目时（例如《斗破苍穹》2017 动画与 2018 真人），如果同名片名已有 matched 记录，且只有一个条目的已知集数范围覆盖当前集，`repair-episode-years` 会把该条目的年份作为检索上下文；两个条目都覆盖或都不覆盖时保持空缺、继续人工审核，不用更新日期或猜测年份强行消歧。该规则也用于入库时的新集数。
 - 频道把集数直接拼在片名后（「牧神记79」「吞噬星空219」「仙逆136」）时，`normalize-episode-suffix` 会把它拆成标题 + `episode`。规则只处理尾部 19–999 的数字，且同组或同名已匹配记录里至少有一条真实 TV 记录；`流浪地球2`、`电锯惊魂10`、`银翼杀手2049` 这类续集/年份片名不会被拆。命令默认只预览，加 `--apply` 才写标题、季集并重置待匹配；匹配后再按正常高置信规则关联。入库流程也会对本次新增记录自动执行同一规则，命令用于存量修复或手工重跑。
@@ -219,6 +227,8 @@ FastAPI 路由只在没有阻塞 I/O 时使用 `async def`；SQLite 查询、文
 - 所有产生或重算片名的入口（Webhook、Telegram 导出、网页导入、CLI 导入、`retitle --apply`、网页编辑片名/年份）都执行自动匹配；人物、整包分享和纯刮削包跳过。单条匹配失败记录为 `error`，不回滚入库。
 - 有歧义进入人工审核；没有候选才触发 IMDb 精确片名和年份后备定位。
 - 手动候选搜索不自动覆盖已确认关联，不把搜索结果直接写成已匹配。
+- 一次搜索耗时数秒到十几秒，写回时必须复查状态：作品在搜索期间已被确认关联时，`save_candidates` 不改候选和状态（返回 `False`），自动关联用 `link_tmdb(..., only_if_unmatched=True)` 不覆盖；人工关联始终生效。
+- 补跑匹配在同一状态档内按 `updated_at` 从旧到新取（每次搜索都会刷新它），积压超过 `limit` 时反复补跑会轮到后面的作品；搜索中的意外异常也记为该作品的 `error`。
 - 作品合并必须保留来源、候选证据和 IMDb 核验记录。
 - 影视库只展示明确匹配到 TMDB ID 的作品（`matched`）；`pending`/`review`/`not_found`/`error` 条目不进影视库列表，统一在「待匹配」视图处理。待确认（`review`）条目用最优候选的海报临时展示，正式关联后由官方海报覆盖。
 - 电影/剧集海报墙使用固定列数（≥1160px 六列、≥860px 四列、≥560px 三列，更窄两列），不用 `auto-fill` 的浮动列数：列数必须能整除「每页 24/36/48/60」（2/3/4/6 均可），这样整页数据总是排成完整整行，不会出现末行只剩一张海报的错位布局。海报统一按 2:3 裁切，标题与副标题各占一行并省略溢出，保证同一行卡片高度一致（`tests/test_poster_grid_layout.py` 固化了该约束）。
@@ -231,7 +241,8 @@ FastAPI 路由只在没有阻塞 I/O 时使用 `async def`；SQLite 查询、文
 - 入库时仍对每条 115/123/光鸭链接做一次只读有效性校验；资源库不再展示文件数量和目录预览。
 - 已经缓存的 `metadata_json.share_snapshot` 不再更新，也不参与识别；本地对已缓存失效分享的清理保留（不产生网络请求）。
 - 只有明确业务码 `4100010` 或 `4100009` 才删除来源；访问码错误、验证码、限流和普通网络故障不得误删。
-- 全量检查通过 `python3 app.py check-shares` 执行，加 `--imported` 只检查批量导入（`app.py import`）的来源；访问保护触发后必须人工处理，不能连续重试绕过限制。
+- 全量检查通过 `python3 app.py check-shares` 执行，加 `--imported` 只检查批量导入（`app.py import`）的来源；访问保护触发后必须人工处理，不能连续重试绕过限制。每次新开检查前的全库备份只保留最近 3 份。
+- 请求闸门触发暂停后，全部 115 校验停摆直到人工解除：确认访问限制已处理，在「入库记录」页点「恢复访问」（`POST /api/share-gate/resume`）或执行 `app.py resume-115`。解除只清除暂停标记并重置损坏的状态文件，下一次请求仍等满 5 秒间隔；自动流程不得调用恢复。
 
 ## 7. API 与运行命令
 
@@ -258,13 +269,14 @@ FastAPI 路由只在没有阻塞 I/O 时使用 `async def`；SQLite 查询、文
 ./.venv/bin/python app.py retitle --apply    # 写库并把改过标题的作品重置为待匹配
 ./.venv/bin/python app.py check-shares --resume
 ./.venv/bin/python app.py check-shares --imported
+./.venv/bin/python app.py resume-115            # 人工确认后解除 115 请求闸门的暂停
 ```
 
-主要 API：
+主要 API（除健康检查和标注「需 … Key」的接口外，都只对 `MEDIA_ADMIN_NETWORKS` 内的客户端开放）：
 
 | 方法 | 路径 | 作用 |
 | --- | --- | --- |
-| GET | `/api/health` | 健康检查 |
+| GET | `/api/health` | 健康检查（不受管理网段限制） |
 | GET | `/api/stats` | 作品、来源和待匹配统计 |
 | GET | `/api/dashboard/overview` | 仪表盘只读聚合：今日/昨日同期、每日趋势、资料库匹配、来源构成、频道贡献和最近入库；`days=7..90`，默认 30 |
 | GET | `/api/media` | 本地作品检索和筛选；列表项附带候选数量与最高分候选 |
@@ -273,15 +285,18 @@ FastAPI 路由只在没有阻塞 I/O 时使用 `async def`；SQLite 查询、文
 | GET | `/api/series/{id}` | 系列详情：系列内的作品清单（含 TMDB 状态和来源数；前端页面已移除） |
 | GET | `/api/resources` | 来源列表；`resource_group=all/media/person/series/music/nsfw/other/unrecognized` 指定固定分类，其他参数用于类内筛选；人物页可附加 `aggregate=person`，合集页可附加 `aggregate=series`；`include_resources=false` 只返回分组头，来源在点开分组后加载 |
 | GET | `/api/resources/group` | 读取单个分组详情；`group_id=`、`aggregate=person/series` 及与列表一致的筛选参数，返回该分组的全部来源 |
-| POST | `/api/tmdb/sync` | 批量匹配待处理作品 |
+| POST | `/api/tmdb/sync` | 在后台启动一轮待处理作品的批量匹配，立即返回进度（`running` 等）；已有一轮在跑时返回它的进度 |
+| GET | `/api/tmdb/sync` | 查询上述批量匹配的进度与结果，前端轮询到 `running=false` |
+| GET | `/api/share-gate` | 115 请求闸门是否处于暂停 |
+| POST | `/api/share-gate/resume` | 人工解除 115 请求闸门的暂停 |
 | GET | `/api/ingestion/records` | 入库记录和今日数量；`status=` 按事件状态筛选，`q=` 搜索频道/原文/链接/媒体 |
 | GET | `/api/ingestion/records/{id}` | 查看单条入库消息明细 |
 | POST | `/api/ingestion/records/{id}/retry` | 重试单条入库记录的未成功来源（已入库来源不重复探测） |
 | POST | `/api/ingestion/retry-failed` | 批量重试失败的入库记录 |
 | POST | `/api/v1/ingestion/messages` | 接收外部消息，需 Bearer Key |
 | GET | `/api/v1/ingestion/messages/{id}` | 查询单条接收记录，需 Bearer Key |
-| GET/POST | `/api/v1/settings/ingestion` | 读取或保存接入 Key；仅 `MEDIA_ADMIN_NETWORKS` 内的客户端可访问 |
-| GET | `/api/media/tmdb/{tmdb_id}/resources` | 只读资源查询，需 `X-API-Key` |
+| GET/POST | `/api/v1/settings/ingestion` | 读取或保存接入 Key |
+| GET | `/api/media/tmdb/{tmdb_id}/resources` | 只读资源查询，需 `X-API-Key`；可选 `type=movie/tv`，电影与剧集同号且未带 `type` 时返回 409 |
 
 `.env` 只保存本机凭证，不得提交或打印：
 
@@ -321,7 +336,7 @@ git diff --check
 
 验收需覆盖受影响的真实路径：消息幂等、解析字段、入库记录频道/渠道/媒体、头像获取失败降级、TMDB 自动匹配、旧数据库迁移和前端移动端布局。涉及外部网络的测试必须使用临时数据库和可控 mock，不把线上凭证写进测试。
 
-当前提交基线已完成以下验证：后端 `unittest` 共 472 项通过，`compileall`、`git diff --check` 和前端 `npm run build` 均通过。验证不包含线上 Telegram、115 或 TMDB 凭证，也不代表外部服务持续可用。NAS 部署已通过镜像构建、`/api/health`、设置接口、SQLite `integrity_check`/`foreign_key_check`、迁移前后行数核验，并完成 3 条真实频道消息经 telegram-hub 推送到 NAS 的端到端验证。
+当前提交基线已完成以下验证：后端 `unittest` 共 518 项通过，`compileall`、`git diff --check` 和前端 `npm run build` 均通过。验证不包含线上 Telegram、115 或 TMDB 凭证，也不代表外部服务持续可用。NAS 部署已通过镜像构建、`/api/health`、设置接口、SQLite `integrity_check`/`foreign_key_check`、迁移前后行数核验，并完成 3 条真实频道消息经 telegram-hub 推送到 NAS 的端到端验证。
 
 ## 9. AI 开发纪律
 

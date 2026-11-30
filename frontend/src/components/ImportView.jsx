@@ -15,11 +15,12 @@ import {
   RefreshCw,
   Search,
   Send,
+  ShieldAlert,
   Sparkles,
   UploadCloud,
   X,
 } from "lucide-react";
-import { getIngestionRecord, getIngestionRecords, importText, reprocessIgnoredIngestion, retryFailedIngestions, retryIngestionRecord } from "../api";
+import { getIngestionRecord, getIngestionRecords, getShareGate, importText, reprocessIgnoredIngestion, resumeShareGate, retryFailedIngestions, retryIngestionRecord } from "../api";
 import { formatDateTime, formatNumber } from "../lib/format";
 
 const SOURCE_LABELS = { telegram: "Telegram", discord: "Discord", webhook: "Webhook" };
@@ -122,6 +123,8 @@ export default function ImportView({ onImported, manualOpen, onCloseManual, init
   const [reprocessNotice, setReprocessNotice] = useState(null);
   const [retrying, setRetrying] = useState(false);
   const [retryingRecord, setRetryingRecord] = useState(false);
+  const [gate, setGate] = useState(null);
+  const [resumingGate, setResumingGate] = useState(false);
   const [toast, setToast] = useState(null);
   const reprocessNoticeTimer = useRef(null);
   const toastTimer = useRef(null);
@@ -150,6 +153,8 @@ export default function ImportView({ onImported, manualOpen, onCloseManual, init
     } finally {
       setRecordsLoading(false);
     }
+    // 115 闸门状态只是页面上的提示，读不到不影响记录列表。
+    getShareGate().then(setGate).catch(() => {});
   }, [statusFilter, search]);
 
   useEffect(() => {
@@ -200,6 +205,18 @@ export default function ImportView({ onImported, manualOpen, onCloseManual, init
       reprocessNoticeTimer.current = window.setTimeout(() => setReprocessNotice(null), 5000);
     } finally {
       setReprocessing(false);
+    }
+  };
+
+  const resumeGate = async () => {
+    setResumingGate(true);
+    try {
+      setGate(await resumeShareGate());
+      showToast("success", "已恢复 115 访问");
+    } catch (nextError) {
+      showToast("error", `恢复失败：${nextError.message}`, 5000);
+    } finally {
+      setResumingGate(false);
     }
   };
 
@@ -337,6 +354,15 @@ export default function ImportView({ onImported, manualOpen, onCloseManual, init
                 {reprocessing ? "识别中…" : "重新识别未识别媒体"}
               </button>
             </div>
+            {gate?.paused ? (
+              <span className="ingestion-notice ingestion-notice--error" role="status">
+                <ShieldAlert size={13} />
+                115 访问已暂停{gate.paused_at ? ` · ${formatDateTime(gate.paused_at)}` : ""}
+                <button type="button" className="ingestion-notice-action" onClick={resumeGate} disabled={resumingGate}>
+                  {resumingGate ? "恢复中…" : "恢复访问"}
+                </button>
+              </span>
+            ) : null}
             {reprocessNotice ? (
               <span className={`ingestion-notice ingestion-notice--${reprocessNotice.tone}`} role="status" aria-live="polite">
                 {reprocessNotice.tone === "progress" ? <LoaderCircle size={13} className="spin" /> : reprocessNotice.tone === "error" ? <X size={13} /> : <CheckCircle2 size={13} />}

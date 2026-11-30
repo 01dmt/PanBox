@@ -159,11 +159,12 @@ def existing_message_ids(*, channel_username: str | None, channel_id: str | None
     return {str(row["message_id"]) for row in rows}
 
 
-def clear_interrupted_events(*, channel_username: str | None, channel_id: str | None, db_path=None) -> int:
-    """清掉上次导入中断留下的 `queued` 半截记录，返回删除条数。
+def count_interrupted_events(*, channel_username: str | None, channel_id: str | None, db_path=None) -> int:
+    """统计上次导入中断留下的 `queued` 半截记录条数。
 
-    `receive` 对已存在的事件只会回放当时的状态、不会重新处理，所以必须先删掉这些
-    半截记录，对应的消息才能重新进入入库链路补完；删除会级联清掉它们的来源明细。
+    这些记录不再删除：服务进程此刻可能正在处理同频道刚推送进来的消息（同样是
+    `queued`），删掉会让那条消息凭空丢失。本次导入改为让 `receive` 就地接着处理
+    （``resume_queued=True``），不产生新记录，也不丢来源明细。
     """
     clauses = ["service='telegram'", "status='queued'"]
     params: list[str] = []
@@ -177,16 +178,15 @@ def clear_interrupted_events(*, channel_username: str | None, channel_id: str | 
         return 0
     with connect(db_path) as db:
         try:
-            cursor = db.execute(f"DELETE FROM ingestion_events WHERE {' AND '.join(clauses)}", params)
+            row = db.execute(f"SELECT COUNT(*) FROM ingestion_events WHERE {' AND '.join(clauses)}", params).fetchone()
         except sqlite3.OperationalError:
             return 0
-        deleted = int(cursor.rowcount or 0)
-    return max(deleted, 0)
+    return int(row[0] or 0)
 
 
 def _default_receiver(db_path, *, auto_match: bool = True) -> Callable[[dict[str, Any]], dict[str, Any]]:
     def _receive_sync(body: dict[str, Any]) -> dict[str, Any]:
-        return receive(body, db_path, background=False, auto_match=auto_match)
+        return receive(body, db_path, background=False, auto_match=auto_match, resume_queued=True)
 
     return _receive_sync
 
@@ -255,8 +255,8 @@ def import_export(
     resolved_username = identity["channel_username"]
     resolved_name = identity["channel_name"]
 
-    # 上次导入被打断会留下 queued 半截记录：先清掉，这些消息才能重新进入链路补完。
-    requeued = 0 if dry_run else clear_interrupted_events(
+    # 上次导入被打断会留下 queued 半截记录：它们不算已入库，本次会重新送入链路就地补完。
+    requeued = 0 if dry_run else count_interrupted_events(
         channel_username=resolved_username, channel_id=resolved_id, db_path=db_path
     )
     existing = existing_message_ids(channel_username=resolved_username, channel_id=resolved_id, db_path=db_path)

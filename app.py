@@ -35,6 +35,7 @@ from backend.type_evidence import (
     describe_type_evidence,
 )
 from backend.share_audit import audit_share_links
+from backend.share115 import ShareRequestGate
 
 
 def load_env(path: Path) -> None:
@@ -153,6 +154,8 @@ def parser() -> argparse.ArgumentParser:
     audit_command = commands.add_parser("check-shares", help="低频检查全部 115 分享，只删除确认已取消或失效的链接")
     audit_command.add_argument("--resume", action="store_true", help="从上次未完成的位置继续，不重复检查已处理链接")
     audit_command.add_argument("--imported", action="store_true", help="只检查批量导入（app.py import）的来源，跳过入库时已校验的 webhook 来源")
+
+    commands.add_parser("resume-115", help="人工确认后解除 115 请求闸门的暂停（访问限制处理完再用）")
 
     serve_command = commands.add_parser("serve", help="启动本地 Web 管理界面")
     serve_command.add_argument("--host", default=os.getenv("MEDIA_HOST", "127.0.0.1"))
@@ -306,6 +309,16 @@ def main() -> None:
 
     if args.command == "check-shares":
         print(audit_share_links(db_path, resume=args.resume, imported_only=args.imported))
+        return
+
+    if args.command == "resume-115":
+        gate = ShareRequestGate()
+        before = gate.status()
+        if not before["paused"]:
+            print("115 请求闸门没有暂停，无需恢复。")
+            return
+        gate.resume()
+        print(f"已解除 115 请求闸门的暂停（暂停于 {before.get('paused_at') or '未知时间'}）；待校验的链接会在各自的重试时间到期后继续。")
         return
 
     if args.command == "serve":

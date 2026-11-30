@@ -15,6 +15,7 @@ import {
   linkCandidate,
   rejectCandidate,
   searchCandidates,
+  getSyncStatus,
   syncPending,
   unlinkTmdb,
   updateMedia,
@@ -606,7 +607,13 @@ export default function App() {
   const handleSync = useCallback(async () => {
     try {
       setSyncing(true);
-      const result = await syncPending(20);
+      // 补匹配在后台执行：提交后轮询进度，直到这一轮跑完。
+      let result = await syncPending(20);
+      while (result.running) {
+        await new Promise((resolve) => window.setTimeout(resolve, 1500));
+        result = await getSyncStatus();
+      }
+      if (result.error) throw new Error(result.error);
       setNotice(
         `已处理 ${result.processed} 条：自动匹配 ${result.matched}，待确认 ${result.review}，未找到 ${result.not_found}。`
         + (result.removed_sources ? `已清理 ${result.removed_sources} 条已取消分享、${result.removed || 0} 条无来源记录。` : ""),

@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any, Iterable, Optional
 
 from .importers import ParsedSource, canonical_share_url, content_digest, detect_source_kind, iter_sources, normalize_title
-from .schema import connect, init_db
+from .schema import connect, ensure_db
 from .resource_metadata import av_code, classify_metadata_pack, clean_person_name, infer_class
 from .collection_markers import COLLECTION_RE
 from .telegram_avatar import cache_channel_avatar, cached_channel_avatar, normalize_channel_username
@@ -541,7 +541,7 @@ def import_content(
     db_path: str | Path | None = None,
     parsed_sources: Iterable[ParsedSource] | None = None,
 ) -> dict[str, Any]:
-    init_db(db_path)
+    ensure_db(db_path)
     actual_kind = detect_source_kind(content) if kind == "auto" else kind
     digest = content_digest(content)
     now = utc_now()
@@ -549,6 +549,7 @@ def import_content(
     inserted_source_keys: list[str] = []
     duplicate_source_keys: list[str] = []
     error_source_keys: list[str] = []
+    error_source_errors: dict[str, str] = {}
     affected_media_ids: set[int] = set()
 
     with connect(db_path) as connection:
@@ -594,9 +595,10 @@ def import_content(
                 else:
                     duplicates += 1
                     duplicate_source_keys.append(source.source_key)
-            except Exception:
+            except Exception as exc:
                 errors += 1
                 error_source_keys.append(source.source_key)
+                error_source_errors[source.source_key] = (str(exc) or type(exc).__name__)[:300]
 
         refresh_metadata_flags(connection, affected_media_ids)
         connection.execute(
@@ -620,6 +622,7 @@ def import_content(
         "inserted_source_keys": inserted_source_keys,
         "duplicate_source_keys": duplicate_source_keys,
         "error_source_keys": error_source_keys,
+        "error_source_errors": error_source_errors,
         "media_ids": sorted(affected_media_ids),
     }
 
@@ -1298,14 +1301,39 @@ def list_media(
     }
 
 
-def get_media_by_tmdb_id(tmdb_id: int, db_path: str | Path | None = None) -> dict[str, Any] | None:
-    """Return the locally cached work and all its sources for a TMDB ID."""
+class AmbiguousTmdbId(ValueError):
+    """同一个数字 ID 在库里同时对应电影和剧集，调用方必须指明类型。"""
+
+
+def get_media_by_tmdb_id(
+    tmdb_id: int,
+    db_path: str | Path | None = None,
+    media_type: str | None = None,
+) -> dict[str, Any] | None:
+    """Return the locally cached work and all its sources for a TMDB ID.
+
+    TMDB 的电影和剧集各自编号，同一个数字可能是两部不同的作品。``media_type``
+    （movie/tv）指定要哪一部；不指定且库里两种都有时抛 ``AmbiguousTmdbId``，
+    而不是悄悄返回其中一部。
+    """
+    if media_type is not None and media_type not in {"movie", "tv"}:
+        raise ValueError("type 只能是 movie 或 tv。")
     with connect(db_path) as connection:
-        row = connection.execute(
-            "SELECT id FROM media_items WHERE tmdb_id = ? ORDER BY id LIMIT 1",
-            (tmdb_id,),
-        ).fetchone()
-    return get_media(int(row["id"]), db_path) if row else None
+        if media_type:
+            rows = connection.execute(
+                "SELECT id, tmdb_media_type FROM media_items WHERE tmdb_id = ? AND tmdb_media_type = ? ORDER BY id LIMIT 1",
+                (tmdb_id, media_type),
+            ).fetchall()
+        else:
+            rows = connection.execute(
+                "SELECT id, tmdb_media_type FROM media_items WHERE tmdb_id = ? ORDER BY id",
+                (tmdb_id,),
+            ).fetchall()
+    if not rows:
+        return None
+    if len({row["tmdb_media_type"] for row in rows}) > 1:
+        raise AmbiguousTmdbId(f"TMDB ID {tmdb_id} 同时对应电影和剧集，请加参数 type=movie 或 type=tv。")
+    return get_media(int(rows[0]["id"]), db_path)
 
 
 def list_series(q: str = "", db_path: str | Path | None = None) -> list[dict[str, Any]]:
@@ -1695,7 +1723,10 @@ def pending_media_ids(
               AND (? = 0 OR series_id IS NOT NULL)
             -- 顺序：待匹配 → 上次网络失败（重试有可能成功）→ 待确认 → 明确没找到。
             -- review 重跑通常还是 review，所以不能让它把 error 的补试挤掉。
-            ORDER BY CASE tmdb_status WHEN 'pending' THEN 0 WHEN 'error' THEN 1 WHEN 'review' THEN 2 ELSE 3 END, id
+            -- 同一档内按最久没动过的优先：每次搜索都会刷新 updated_at，积压超过 limit 时
+            -- 反复补跑会轮到后面的作品，而不是永远重搜 id 最小的那一批。
+            ORDER BY CASE tmdb_status WHEN 'pending' THEN 0 WHEN 'error' THEN 1 WHEN 'review' THEN 2 ELSE 3 END,
+                     updated_at, id
             LIMIT ?
             """,
             (1 if series_only else 0, min(max(limit, 1), 5000)),
@@ -1709,9 +1740,22 @@ def save_candidates(
     status: str,
     error: str | None = None,
     db_path: str | Path | None = None,
-) -> None:
+) -> bool:
+    """保存候选并写回匹配状态；作品已确认关联时不做任何改动并返回 False。
+
+    一次搜索要几秒到十几秒，期间作品可能已被人工关联（或被另一条线程自动关联）。
+    搜索结果晚到时不能把已确认的关联降级成待确认/未找到/错误。
+    """
     now = utc_now()
     with connect(db_path) as connection:
+        if status != "matched":
+            # 先用一条带条件的写语句占住写锁并确认状态，之后的改动才不会与关联操作交错。
+            touched = connection.execute(
+                "UPDATE media_items SET updated_at = ? WHERE id = ? AND NOT (tmdb_status = 'matched' AND tmdb_id IS NOT NULL)",
+                (now, media_id),
+            ).rowcount
+            if not touched and connection.execute("SELECT 1 FROM media_items WHERE id = ?", (media_id,)).fetchone():
+                return False
         connection.execute("DELETE FROM tmdb_candidates WHERE media_id = ?", (media_id,))
         for candidate in candidates:
             connection.execute(
@@ -1761,6 +1805,7 @@ def save_candidates(
                 """,
                 (media_id, media_id),
             )
+    return True
 
 
 def merge_media_items(
@@ -1840,14 +1885,20 @@ def link_tmdb(
     db_path: str | Path | None = None,
     *,
     canonical_year: int | None = None,
+    only_if_unmatched: bool = False,
 ) -> int:
+    """关联到 TMDB 条目，返回最终保留的作品 id。
+
+    ``only_if_unmatched=True`` 用于自动关联：作品在搜索期间已被确认关联时不覆盖，
+    原样返回。人工关联不带这个参数，始终生效。
+    """
     if canonical_year is not None and (isinstance(canonical_year, bool) or not isinstance(canonical_year, int) or not 1870 <= canonical_year <= 2100):
         raise ValueError("无效的核验年份。")
     media_type = details["media_type"]
     tmdb_id = int(details["tmdb_id"])
     now = utc_now()
     with connect(db_path) as connection:
-        connection.execute(
+        updated = connection.execute(
             """
             UPDATE media_items
             SET
@@ -1858,7 +1909,7 @@ def link_tmdb(
                 last_tmdb_error = NULL,
                 media_type = ?,
                 updated_at = ?
-            WHERE id = ?
+            WHERE id = ? AND (? = 0 OR NOT (tmdb_status = 'matched' AND tmdb_id IS NOT NULL))
             """,
             (
                 tmdb_id,
@@ -1877,8 +1928,11 @@ def link_tmdb(
                 media_type,
                 now,
                 media_id,
+                1 if only_if_unmatched else 0,
             ),
-        )
+        ).rowcount
+        if only_if_unmatched and not updated:
+            return media_id
 
         duplicate = connection.execute(
             """
