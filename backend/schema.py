@@ -4,6 +4,7 @@ import os
 import json
 import re
 import sqlite3
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -981,6 +982,54 @@ def _ensure_search_index(connection):
     """)
 
 
+_ENSURE_LOCK = threading.Lock()
+_ENSURED: dict[str, int] = {}
+
+
+def ensure_db(db_path: str | os.PathLike[str] | None = None) -> Path:
+    """每个进程对同一个数据库文件只做一次完整初始化。
+
+    ``init_db`` 会跑全部迁移检查，放在每条消息的入库路径上代价随数据量增长；
+    入库、导入等热路径改用本函数。文件被删掉重建（inode 变化）时会重新初始化。
+    """
+    path = resolve_db_path(db_path)
+    with _ENSURE_LOCK:
+        try:
+            inode = path.stat().st_ino
+        except OSError:
+            inode = None
+        if inode is not None and _ENSURED.get(str(path)) == inode:
+            return path
+        init_db(path)
+        _ENSURED[str(path)] = path.stat().st_ino
+    return path
+
+
+def _migrate_season_end_backfill(connection: sqlite3.Connection) -> None:
+    """一次性回填：旧数据只在 metadata 里保存了 S1-S3 区间，补到 season_end 列。
+
+    新来源入库时解析器已直接写入 season_end；这里若每次初始化都重扫，
+    等于每次启动/入库都把几乎整张来源表读一遍。
+    """
+    migration = "season_end_backfill_v1"
+    if connection.execute("SELECT 1 FROM schema_migrations WHERE name=?", (migration,)).fetchone():
+        return
+    for row in connection.execute("SELECT id, metadata_json FROM source_records WHERE season_end IS NULL").fetchall():
+        try:
+            metadata = json.loads(row["metadata_json"] or "{}")
+        except (TypeError, json.JSONDecodeError):
+            metadata = {}
+        if not isinstance(metadata, dict):
+            continue
+        season_range = metadata.get("season_range")
+        if not (isinstance(season_range, list) and len(season_range) == 2):
+            match = re.search(r"(?i)\bS(\d{1,2})\s*[-~]\s*S?(\d{1,2})(?=$|\D)", str(metadata.get("context") or ""))
+            season_range = [int(match.group(1)), int(match.group(2))] if match else None
+        if isinstance(season_range, list) and len(season_range) == 2 and int(season_range[1]) > int(season_range[0]):
+            connection.execute("UPDATE source_records SET season_end = ? WHERE id = ?", (int(season_range[1]), row["id"]))
+    connection.execute("INSERT INTO schema_migrations(name) VALUES (?)", (migration,))
+
+
 def init_db(db_path: str | os.PathLike[str] | None = None) -> Path:
     path = resolve_db_path(db_path)
     with connect(path) as connection:
@@ -1108,17 +1157,7 @@ def init_db(db_path: str | os.PathLike[str] | None = None) -> Path:
         if "last_checked_at" in source_columns:
             connection.execute("CREATE INDEX IF NOT EXISTS idx_sources_updated ON source_records(COALESCE(last_checked_at, created_at) DESC, id DESC)")
         _ensure_search_index(connection)
-        # Older rows may only have the original S1-S3 heading in metadata.
-        # Backfill the first-class range column so the database and UI agree.
-        for row in connection.execute("SELECT id, metadata_json FROM source_records WHERE season_end IS NULL"):
-            try:
-                metadata = json.loads(row["metadata_json"] or "{}")
-            except (TypeError, json.JSONDecodeError):
-                metadata = {}
-            season_range = metadata.get("season_range")
-            if not (isinstance(season_range, list) and len(season_range) == 2):
-                match = re.search(r"(?i)\bS(\d{1,2})\s*[-~]\s*S?(\d{1,2})(?=$|\D)", str(metadata.get("context") or ""))
-                season_range = [int(match.group(1)), int(match.group(2))] if match else None
-            if isinstance(season_range, list) and len(season_range) == 2 and int(season_range[1]) > int(season_range[0]):
-                connection.execute("UPDATE source_records SET season_end = ? WHERE id = ?", (int(season_range[1]), row["id"]))
+        _migrate_season_end_backfill(connection)
+        # 频道头像的查找与回写都按频道用户名定位，避免每条消息全表扫描入库记录。
+        connection.execute("CREATE INDEX IF NOT EXISTS idx_ingestion_channel ON ingestion_events(channel_username, received_at)")
     return path

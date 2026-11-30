@@ -7,6 +7,8 @@ from html.parser import HTMLParser
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
+from .importers import SHARE_URL_RE
+
 
 RESOURCE_PAGE_RE = re.compile(r"https?://[^\s<>]+", re.IGNORECASE)
 RESOURCE_PAGE_HOSTS = {"telegra.ph", "files.catbox.moe"}
@@ -76,8 +78,9 @@ class _TelegraphParser(HTMLParser):
 
 
 def _is_supported_source(url: str) -> bool:
+    # 与解析器识别的网盘保持一致（115 / 123 / 光鸭），否则资源页里的这些链接会被直接丢掉。
     lowered = url.lower()
-    return lowered.startswith("ed2k://") or bool(re.match(r"https?://(?:www\.)?115(?:cdn)?\.com/s/", lowered))
+    return lowered.startswith("ed2k://") or bool(SHARE_URL_RE.match(lowered))
 
 
 def _page_title(parser: _TelegraphParser) -> str | None:
@@ -116,6 +119,12 @@ def supported_page_urls(text: str) -> list[str]:
     return urls
 
 
+class ExpandedText(str):
+    """展开后的正文；``failed_urls`` 记录没抓到的资源页，供调用方区分“没有资源”和“暂时抓不到”。"""
+
+    failed_urls: tuple[str, ...] = ()
+
+
 def expand_resource_pages(text: str, inherited_heading: str | None = None) -> str:
     """Append source-bearing content from supported resource pages.
 
@@ -134,11 +143,13 @@ def expand_resource_pages(text: str, inherited_heading: str | None = None) -> st
     sections = [text]
     queue = list(urls)
     seen = set(urls)
+    failed: list[str] = []
     while queue:
         url = queue.pop(0)
         try:
             title, page_text = fetch_resource_page(url)
         except Exception:
+            failed.append(url)
             continue
         nested = [nested_url for nested_url in supported_page_urls(page_text) if nested_url not in seen]
         seen.update(nested)
@@ -158,4 +169,6 @@ def expand_resource_pages(text: str, inherited_heading: str | None = None) -> st
         heading = f"{title}\n" if title else ""
         source_text = "\n".join(source_lines)
         sections.append(f"{heading}{source_text}")
-    return "\n".join(sections)
+    expanded = ExpandedText("\n".join(sections))
+    expanded.failed_urls = tuple(failed)
+    return expanded

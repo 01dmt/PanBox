@@ -15,6 +15,7 @@ import {
   X,
 } from "lucide-react";
 import Inspector from "./Inspector";
+import { EmptyState, PageHeader } from "./PageShell";
 import { displayMediaType, formatDateTime, formatNumber, posterUrl } from "../lib/format";
 
 const STATUS_TABS = [
@@ -276,21 +277,14 @@ export default function PendingView({
   const selectOptions = (choices) => choices.map(([value, label]) => <option key={value} value={value}>{label}</option>);
 
   return (
-    <main className="pending-page" aria-label="待匹配审核">
-      <header className="dash-top pending-top">
-        <div>
-          <span className="dash-kicker">CURATION / 匹配审核</span>
-          <h1>待匹配</h1>
-          <p>按状态逐条复核候选，选中作品后在详情面板完成关联。</p>
-        </div>
-        <div className="pending-top-actions">
-          {!tmdbConfigured ? <span className="pending-tmdb-warning">未配置 TMDB，候选搜索不可用</span> : null}
-          <button type="button" className="dash-btn primary" onClick={onSync} disabled={syncing}>
-            {syncing ? <LoaderCircle size={15} className="spin" /> : <Sparkles size={15} />}
-            {syncing ? "匹配中…" : "自动匹配 20 条"}
-          </button>
-        </div>
-      </header>
+    <main className="page-shell pending-page" aria-label="待匹配审核">
+      <PageHeader title="待匹配">
+        {!tmdbConfigured ? <span className="page-head-note">未配置 TMDB，候选搜索不可用</span> : null}
+        <button type="button" className="page-btn primary" onClick={onSync} disabled={syncing}>
+          {syncing ? <LoaderCircle size={15} className="spin" /> : <Sparkles size={15} />}
+          {syncing ? "匹配中…" : "自动匹配 20 条"}
+        </button>
+      </PageHeader>
 
       <section className="pending-tabs" role="tablist" aria-label="按匹配状态筛选">
         {STATUS_TABS.map((tab) => {
@@ -382,12 +376,9 @@ export default function PendingView({
           <div className="pending-list" ref={listRef} aria-busy={loading}>
             {loading && !pageData.items.length ? <SkeletonRows /> : null}
             {!loading && !pageData.items.length ? (
-              <div className="pending-empty">
-                <Film size={26} aria-hidden="true" />
-                <strong>没有符合条件的待处理作品</strong>
-                <span>调整状态分栏或筛选条件后再试。</span>
-                <button type="button" className="dash-btn" onClick={resetFilters}>清除筛选</button>
-              </div>
+              <EmptyState icon={<Film size={22} />} title="没有符合条件的待处理作品">
+                <button type="button" className="page-btn" onClick={resetFilters}>清除筛选</button>
+              </EmptyState>
             ) : null}
             {layout === "list" && pageData.items.length ? (
               <>

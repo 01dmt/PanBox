@@ -185,3 +185,15 @@ export function syncPending(limit = 20) {
     body: JSON.stringify({ limit }),
   });
 }
+
+export function getSyncStatus() {
+  return request("/api/tmdb/sync");
+}
+
+export function getShareGate() {
+  return request("/api/share-gate");
+}
+
+export function resumeShareGate() {
+  return request("/api/share-gate/resume", { method: "POST", body: "{}" });
+}

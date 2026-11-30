@@ -24,10 +24,12 @@ from .repository import (
     list_media,
     unlink_tmdb,
     update_media_fields,
+    AmbiguousTmdbId,
     get_media_by_tmdb_id,
 )
 from .schema import ROOT_DIR, init_db, resolve_db_path
 from . import ingestion
+from .admin_access import admin_denial, parse_admin_networks
 from .ingestion_config import INGESTION_CONFIG_PATH, read_ingestion_key, save_ingestion_key
 from .tmdb import TmdbClient, TmdbError, bulk_match, search_media
 from .share115 import Share115Error, cleanup_cancelled_shares
@@ -48,6 +50,7 @@ INGESTION_RECORD_RETRY_RE = re.compile(r"^/api/ingestion/records/([A-Za-z0-9_-]+
 class MediaRequestHandler(BaseHTTPRequestHandler):
     db_path: Path = resolve_db_path()
     static_dir: Path = DIST_DIR
+    admin_networks = None
     server_version = "Yingku/1.0"
 
     def log_message(self, fmt: str, *args: Any) -> None:
@@ -104,12 +107,20 @@ class MediaRequestHandler(BaseHTTPRequestHandler):
             parsed = urlparse(self.path)
             path = parsed.path
             query = parse_qs(parsed.query)
+            if not self._admin_allowed(path):
+                return
 
             resources_match = PUBLIC_RESOURCES_RE.match(path)
             if resources_match:
                 if not self._public_api_key_valid():
                     return
-                item = get_media_by_tmdb_id(int(resources_match.group(1)), self.db_path)
+                try:
+                    item = get_media_by_tmdb_id(
+                        int(resources_match.group(1)), self.db_path, _first(query, "type", "") or None,
+                    )
+                except AmbiguousTmdbId as exc:
+                    self._error(str(exc), HTTPStatus.CONFLICT)
+                    return
                 if not item:
                     self._error("未找到对应 TMDB ID 的媒体或本地资源。", HTTPStatus.NOT_FOUND)
                     return
@@ -231,6 +242,8 @@ class MediaRequestHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         try:
             path = urlparse(self.path).path
+            if not self._admin_allowed(path):
+                return
             if path == "/api/v1/ingestion/messages":
                 if not self._ingestion_key_valid():
                     return
@@ -323,6 +336,8 @@ class MediaRequestHandler(BaseHTTPRequestHandler):
     def do_PATCH(self) -> None:
         try:
             path = urlparse(self.path).path
+            if not self._admin_allowed(path):
+                return
             match = MEDIA_ID_RE.match(path)
             if not match:
                 self._error("API 路径不存在。", HTTPStatus.NOT_FOUND)
@@ -349,6 +364,17 @@ class MediaRequestHandler(BaseHTTPRequestHandler):
             return
         traceback.print_exc()
         self._error("服务器处理请求时发生错误。", HTTPStatus.INTERNAL_SERVER_ERROR)
+
+    def _admin_allowed(self, path: str) -> bool:
+        """与 FastAPI 同一套门禁：管理接口只对 MEDIA_ADMIN_NETWORKS 开放，且拒绝跨站请求。"""
+        cls = type(self)
+        if cls.admin_networks is None:
+            cls.admin_networks = parse_admin_networks()
+        reason = admin_denial(path, self.client_address[0], self.headers.get, cls.admin_networks)
+        if reason:
+            self._error(reason, HTTPStatus.FORBIDDEN)
+            return False
+        return True
 
     def _ingestion_key_valid(self) -> bool:
         expected, _ = read_ingestion_key(INGESTION_CONFIG_PATH)

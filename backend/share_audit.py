@@ -24,6 +24,32 @@ def write_state(path: Path, state: dict[str, Any]) -> None:
     temporary.replace(path)
 
 
+AUDIT_BACKUPS_TO_KEEP = 3
+
+
+def prune_audit_backups(db_path: Path, keep: int = AUDIT_BACKUPS_TO_KEEP) -> int:
+    """只保留最近 ``keep`` 份分享检查备份，返回删除的份数。
+
+    只匹配本模块自己生成的 ``<库名>-before-share-audit-<纳秒时间戳>.db``，不碰其他文件。
+    """
+    prefix = f"{db_path.stem}-before-share-audit-"
+    backups = sorted(
+        (
+            path for path in db_path.parent.glob(f"{prefix}*.db")
+            if path.is_file() and path.name[len(prefix):-3].isdigit()
+        ),
+        key=lambda path: int(path.name[len(prefix):-3]),
+    )
+    removed = 0
+    for path in backups[:-keep] if keep > 0 else backups:
+        try:
+            path.unlink()
+            removed += 1
+        except OSError:
+            pass
+    return removed
+
+
 def audit_status(db_path: str | Path | None = None) -> dict[str, Any]:
     path = audit_path(db_path)
     if not path.exists():
@@ -89,6 +115,7 @@ def audit_share_links(
                 backup = db_path.with_name(f"{db_path.stem}-before-share-audit-{time.time_ns()}.db")
                 with sqlite3.connect(backup) as target:
                     db.backup(target)
+            prune_audit_backups(db_path)
             state = {
                 "db_path": str(db_path), "backup": str(backup), "started_at": utc_now(),
                 "total": len(groups), "source_total": len(rows), "processed": 0,
