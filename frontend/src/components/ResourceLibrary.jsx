@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Archive,
   ArrowLeft,
@@ -22,7 +22,9 @@ import {
   UserRound,
   X,
 } from "lucide-react";
+import { getResourceAccess } from "../api";
 import { formatBytes, formatDate, formatDateTime, formatNumber, posterUrl } from "../lib/format";
+import { useDialogFocus } from "../lib/a11y";
 
 const CLASS_LABELS = { media: "影视", collection: "合集", music: "音乐", person: "人物", other: "其他" };
 const TMDB_LABELS = { matched: "TMDB 已匹配", review: "待确认", not_found: "未找到", error: "匹配错误", unrecognized: "未识别" };
@@ -128,14 +130,6 @@ function ResourceTableRow({
   const isChecking = checkingId === item.id;
   const summary = item.summary || {};
 
-  const handleCopyCode = (e) => {
-    e.stopPropagation();
-    if (item.access_code) {
-      navigator.clipboard.writeText(item.access_code);
-      onCopyNotice?.("提取码已复制");
-    }
-  };
-
   const handleCopyLink = (e) => {
     e.stopPropagation();
     onAction(item.id, "copy");
@@ -157,7 +151,7 @@ function ResourceTableRow({
       onClick={() => onSelect(item.id)}
       role="row"
       tabIndex={0}
-      onKeyDown={(e) => e.key === "Enter" && onSelect(item.id)}
+      onKeyDown={(e) => (e.key === "Enter" || e.key === " ") && (e.preventDefault(), onSelect(item.id))}
       aria-label={`查看 ${title} 详情`}
     >
       {/* 1. Main: Thumbnail + Title + TMDB relation subline */}
@@ -333,7 +327,11 @@ function ResourceAssetCard({
       onClick={() => onSelect(item.id)}
       role="button"
       tabIndex={0}
-      onKeyDown={(e) => e.key === "Enter" && onSelect(item.id)}
+      onKeyDown={(e) => {
+        if (e.key !== "Enter" && e.key !== " ") return;
+        e.preventDefault();
+        onSelect(item.id);
+      }}
       aria-label={`查看 ${title} 详情`}
     >
       <div className="resource-card-top">
@@ -416,7 +414,7 @@ function GroupRow({ group, onOpen, kind = "person" }) {
       className="resource-person-dense-row"
       role="row"
       tabIndex={0}
-      onKeyDown={(e) => e.key === "Enter" && onOpen(group.id)}
+      onKeyDown={(e) => (e.key === "Enter" || e.key === " ") && (e.preventDefault(), onOpen(group.id))}
       aria-label={`查看 ${group.title} 的全部资源`}
       onClick={() => onOpen(group.id)}
     >
@@ -549,18 +547,20 @@ export default function ResourceLibrary({
   onAction,
   onCheck,
   checkingId,
+  layoutMode: layoutModeProp,
   onClearFilters,
   onOpenGroup,
 }) {
   const groupKind = grouped === true ? "person" : grouped;
   const isGrouped = Boolean(groupKind);
-  const [layoutMode, setLayoutMode] = useState(() => {
+  const [internalLayoutMode, setInternalLayoutMode] = useState(() => {
     try {
       return localStorage.getItem("panbox-resource-layout-mode") || "table";
     } catch {
       return "table";
     }
   });
+  const layoutMode = layoutModeProp || internalLayoutMode;
 
   const [toast, setToast] = useState("");
 
@@ -570,14 +570,17 @@ export default function ResourceLibrary({
   };
 
   const handleLayoutModeChange = (mode) => {
-    setLayoutMode(mode);
+    setInternalLayoutMode(mode);
     try {
       localStorage.setItem("panbox-resource-layout-mode", mode);
     } catch {}
   };
 
   return (
-    <section className="resource-library-main" aria-label="资源库">
+    <section
+      className="resource-library-main"
+      aria-label="资源库"
+    >
       {toast && <div className="resource-toast">{toast}</div>}
 
       {/* Header bar */}
@@ -770,6 +773,60 @@ function RawMessageCard({ message, repeat = false }) {
   );
 }
 
+/**
+ * Explicit reveal of one share link.
+ *
+ * Lists and details only carry ``access_code_masked``; the plaintext code comes
+ * from ``GET /api/resources/{id}/access``, which the server records in its audit
+ * log. The code is shown once revealed (the operator asked for it) and copied to
+ * the clipboard on a best-effort basis, because clipboard access can be denied.
+ */
+function RevealCodeButton({ resourceId }) {
+  const [code, setCode] = useState("");
+  const [status, setStatus] = useState("idle"); // idle | loading | copied | shown | error
+
+  const reveal = async () => {
+    setStatus("loading");
+    try {
+      const access = await getResourceAccess(resourceId);
+      if (!access?.access_code) throw new Error("这条来源没有提取码。");
+      setCode(access.access_code);
+      try {
+        await navigator.clipboard.writeText(access.access_code);
+        setStatus("copied");
+      } catch {
+        setStatus("shown");
+      }
+    } catch {
+      setStatus("error");
+    }
+  };
+
+  const label = {
+    idle: "复制提取码",
+    loading: "获取中…",
+    copied: "已复制提取码",
+    shown: "重新获取",
+    error: "重试取提取码",
+  }[status];
+
+  return (
+    <span className="resource-access-reveal">
+      {code && <code>{code}</code>}
+      <button
+        type="button"
+        className="re0-btn small"
+        onClick={reveal}
+        disabled={status === "loading"}
+        title="读取完整提取码（服务端会记录一次审计日志）"
+      >
+        {label}
+      </button>
+    </span>
+  );
+}
+
+
 export function ResourceDetail({
   item,
   loading,
@@ -786,6 +843,9 @@ export function ResourceDetail({
   const [notes, setNotes] = useState("");
   const [resourceClass, setResourceClass] = useState("media");
   const [showRaw, setShowRaw] = useState(false);
+  const dialogRef = useRef(null);
+
+  useDialogFocus({ open, dialogRef, onClose });
 
   useEffect(() => {
     setTags(item?.tags || []);
@@ -802,14 +862,17 @@ export function ResourceDetail({
   return (
     <div
       className="resource-modal-overlay"
+      data-modal-overlay
       onClick={onClose}
       role="presentation"
     >
       <div
         className={`resource-modal-dialog ${showRaw ? "has-raw-expanded" : ""}`}
+        ref={dialogRef}
         role="dialog"
         aria-modal="true"
         aria-labelledby="resource-modal-title"
+        tabIndex={-1}
         onClick={(e) => e.stopPropagation()}
       >
         {loading || !item ? (
@@ -899,6 +962,13 @@ export function ResourceDetail({
                     <code>{item.url_masked || "—"}</code>
                     <CopyButton value={item.url} label="复制" />
                   </div>
+                  {item.has_access_code && (
+                    <div className="resource-detail-link">
+                      <span>提取码</span>
+                      <code>{item.access_code_masked || "****"}</code>
+                      <RevealCodeButton resourceId={item.id} />
+                    </div>
+                  )}
                 </section>
 
                 {/* Status and Technical Facts */}

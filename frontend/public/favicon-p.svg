@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-labelledby="title desc">
+  <title id="title">PanBox P 图标</title>
+  <desc id="desc">深色圆角方形中的高识别度金色 P 字母</desc>
+  <rect width="64" height="64" rx="16" fill="#111119"/>
+  <path fill="#f0b100" d="M17 50V14h19.5C46.2 14 52 19.3 52 27s-5.8 13-15.5 13H27v10zm10-27v8h9c4.1 0 6-1.3 6-4s-1.9-4-6-4z"/>
+  <path d="M17 14h7v36h-7z" fill="#d08700"/>
+  <circle cx="48" cy="47" r="3" fill="#f0b100"/>
+</svg>

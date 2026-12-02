@@ -58,7 +58,7 @@ ssh "${NAS_HOST}" "cd '${APP_DIR}' && docker compose up -d"
 
 echo "==> 等待健康检查"
 for _ in $(seq 1 30); do
-  if ssh "${NAS_HOST}" "curl -fsS --max-time 3 http://127.0.0.1:8088/api/health >/dev/null"; then
+  if ssh "${NAS_HOST}" "curl -fsS --max-time 3 http://127.0.0.1:8088/api/health/live >/dev/null"; then
     ssh "${NAS_HOST}" "docker compose -f '${APP_DIR}/compose.yaml' ps"
     echo "PanBox 已就绪：http://${NAS_HOST}:8088"
     exit 0

@@ -16,7 +16,10 @@ TMDB_STATUSES = {'matched': '已匹配', 'review': '待确认', 'not_found': '�
 RESOURCE_GROUPS = {'all', 'media', 'person', 'series', 'music', 'nsfw', 'other', 'unrecognized'}
 _LOCK = threading.Lock()
 _CHECKS = set()
-BASE_FIELDS = """s.*, m.title AS media_title,m.normalized_title AS media_normalized_title,m.tmdb_id,m.tmdb_media_type,m.tmdb_title,m.poster_path,m.resource_kind,
+LIST_FIELDS = """s.id,s.media_id,s.source_key,s.raw_label,s.filename,s.file_size,s.season,s.season_end,s.episode,
+    s.quality,s.tags_json,s.resource_class,s.availability_status,s.last_checked_at,s.last_check_error,s.search_text,s.created_at,
+    s.source_type,s.provider,s.metadata_json,s.url,
+    m.title AS media_title,m.normalized_title AS media_normalized_title,m.tmdb_id,m.tmdb_media_type,m.tmdb_title,m.poster_path,m.resource_kind,
     m.series_id,ms.title AS series_title,
     CASE WHEN m.tmdb_status='matched' AND m.tmdb_id IS NOT NULL THEN 'matched'
          WHEN m.tmdb_status IN ('review','not_found','error') THEN m.tmdb_status ELSE 'unrecognized' END AS recognition_status,
@@ -25,13 +28,14 @@ BASE_FIELDS = """s.*, m.title AS media_title,m.normalized_title AS media_normali
     CASE WHEN s.source_type='ed2k' THEN 'ed2k' ELSE s.provider END AS provider_id"""
 BASE_FROM = """FROM source_records s JOIN media_items m ON m.id=s.media_id
     LEFT JOIN media_series ms ON ms.id=m.series_id"""
-BASE = f"""SELECT {BASE_FIELDS},
+BASE = f"""SELECT {LIST_FIELDS},
     (SELECT e.channel_name FROM ingestion_links l JOIN ingestion_events e ON e.id=l.ingestion_id
      WHERE l.source_key=s.source_key ORDER BY e.received_at DESC LIMIT 1) AS channel
     {BASE_FROM}"""
 # 统计与全量筛选不需要 channel；去掉逐行相关子查询后 COUNT 会明显变快。
-BASE_NO_CHANNEL = f"""SELECT {BASE_FIELDS}
+BASE_NO_CHANNEL = f"""SELECT {LIST_FIELDS}
     {BASE_FROM}"""
+DETAIL_FIELDS = LIST_FIELDS + ", s.raw_text, s.notes"
 RESOURCE_GROUP_SUFFIX = '''), resources AS (
     SELECT *, CASE
         WHEN resource_class='person' THEN 'person'
@@ -45,9 +49,13 @@ RESOURCE_GROUP_SUFFIX = '''), resources AS (
 ) '''
 CTE = 'WITH resource_sources AS (' + BASE + RESOURCE_GROUP_SUFFIX
 COUNT_CTE = 'WITH resource_sources AS (' + BASE_NO_CHANNEL + RESOURCE_GROUP_SUFFIX
+DETAIL_CTE = 'WITH resource_sources AS (SELECT ' + DETAIL_FIELDS + """,
+    (SELECT e.channel_name FROM ingestion_links l JOIN ingestion_events e ON e.id=l.ingestion_id
+     WHERE l.source_key=s.source_key ORDER BY e.received_at DESC LIMIT 1) AS channel
+    """ + BASE_FROM + RESOURCE_GROUP_SUFFIX
 # 分组列表只需要分组头和计数，不读取 s.*（尤其是不读取 1GB 级的 raw_text）。
 GROUP_FIELDS = """s.id,s.media_id,s.source_key,s.raw_label,s.filename,s.file_size,s.tags_json,s.resource_class,
-    s.availability_status,s.created_at,s.last_checked_at,s.source_type,s.provider,
+    s.availability_status,s.created_at,s.last_checked_at,s.source_type,s.provider,s.search_text,
     m.title AS media_title,m.normalized_title AS media_normalized_title,m.series_id,ms.title AS series_title,
     m.tmdb_id,m.tmdb_media_type,m.tmdb_title,m.poster_path,m.resource_kind,
     CASE WHEN m.tmdb_status='matched' AND m.tmdb_id IS NOT NULL THEN 'matched'
@@ -137,8 +145,9 @@ def _present(row):
             'tmdb_status': row['recognition_status'], 'tmdb_id': row['tmdb_id'] if row['recognition_status']=='matched' else None,
             'tmdb_title': redact(row['tmdb_title']), 'poster_path': row['poster_path'] if row['recognition_status']=='matched' else None,
             'channel': redact(row['channel']), 'url_masked': masked_url(row['url']),
-            'access_code': access_code(row['url']),
-            'access_code_masked': '****' if access_code(row['url']) else '', 'summary': summary}
+            # 列表只给「有没有访问码」，明文提取码只能通过 /api/resources/{id}/access 取得。
+            'access_code_masked': '****' if access_code(row['url']) else '',
+            'has_access_code': bool(access_code(row['url'])), 'summary': summary}
 
 
 def _group_title(row):
@@ -398,13 +407,13 @@ def list_resources(*, q='', resource_group='all', resource_class='all', provider
 
 def get_resource(resource_id, db_path=None):
     with connect(db_path) as db:
-        row = db.execute(CTE+'SELECT * FROM resources WHERE id=?',(resource_id,)).fetchone()
+        row = db.execute(DETAIL_CTE+'SELECT * FROM resources WHERE id=?',(resource_id,)).fetchone()
         if row is None: return None
         result=_present(row)
         messages=db.execute("""SELECT DISTINCT e.id,e.channel_name,e.message_url,e.raw_text,e.received_at,l.status AS link_status
             FROM ingestion_links l
             JOIN ingestion_events e ON e.id=l.ingestion_id WHERE l.source_key=? ORDER BY e.received_at DESC""", (row['source_key'],)).fetchall()
-        related=db.execute(CTE+'SELECT * FROM resources WHERE media_id=? AND id!=? ORDER BY id DESC LIMIT 30',(row['media_id'],resource_id)).fetchall() if row['recognition_status']=='matched' else []
+        related=db.execute(DETAIL_CTE+'SELECT * FROM resources WHERE media_id=? AND id!=? ORDER BY id DESC LIMIT 30',(row['media_id'],resource_id)).fetchall() if row['recognition_status']=='matched' else []
     # 一条来源只归属「真正把它发出来的那条消息」；同一个链接被别的投稿重复发过时
     # 单独放在 repeat_messages 里，避免把 115 分享和 ed2k 文件的出处混成一锅。
     deliveries=[m for m in messages if m['link_status']=='inserted']
@@ -413,6 +422,8 @@ def get_resource(resource_id, db_path=None):
         deliveries=[messages[-1]]
         repeats=[m for m in messages if m['id']!=messages[-1]['id']]
     present=lambda rows:[{k:redact(m[k]) for k in m.keys() if k!='link_status'} for m in rows]
+    # 详情是管理员接口，保留完整 url 作为唯一「完整链接」字段；访问码不再单独
+    # 明文返回，需要时由 /api/resources/{id}/access 显式取得（写入审计日志）。
     result.update(url=row['url'], notes=redact(row['notes']), original_messages=present(deliveries),
                   repeat_messages=present(repeats),
                   raw_text=redact(row['raw_text']), related_sources=[_present(r) for r in related])
@@ -455,7 +466,8 @@ def update_resource(resource_id, values, db_path=None):
     return get_resource(resource_id,db_path)
 
 
-def resource_access(resource_id, db_path=None):
+def get_resource_access(resource_id, db_path=None):
+    """Explicit, audited reveal of one share link (admin route)."""
     with connect(db_path) as db:
         row=db.execute('SELECT url FROM source_records WHERE id=?',(resource_id,)).fetchone()
     if not row: return None

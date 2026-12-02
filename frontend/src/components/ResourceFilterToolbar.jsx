@@ -14,6 +14,7 @@ import {
   X,
 } from "lucide-react";
 import { formatNumber } from "../lib/format";
+import { handleTabListKeyDown } from "../lib/a11y";
 
 const CLASS_OPTIONS = [
   ["all", "全部类型"],
@@ -161,7 +162,7 @@ export default function ResourceFilterToolbar({
     <section className="resource-filter-toolbar" aria-label="资源库分类与筛选">
       {/* Top row: RE0-style Category Tabs + Compact metrics pills */}
       <div className="resource-top-bar">
-        <div className="resource-category-tabs" role="tablist" aria-label="资源分类">
+        <div className="resource-category-tabs" role="tablist" aria-label="资源分类" onKeyDown={handleTabListKeyDown}>
           {GROUPS.map(({ id, label, countKey, Icon }) => {
             const selected = filters.group === id;
             const amount = formatNumber(count(countKey, id === "all" ? total : 0));
@@ -171,6 +172,7 @@ export default function ResourceFilterToolbar({
                 id={`resource-tab-${id}`}
                 type="button"
                 role="tab"
+                tabIndex={selected ? 0 : -1}
                 className={`resource-tab-btn ${selected ? "active" : ""}`}
                 aria-selected={selected}
                 aria-controls="resource-category-panel"

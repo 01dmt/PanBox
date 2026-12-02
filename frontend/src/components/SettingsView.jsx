@@ -1,7 +1,7 @@
 import { Check, CheckCircle2, CloudOff, Copy, Database, KeyRound, RefreshCw, ShieldCheck } from "lucide-react";
 import { useEffect, useState } from "react";
 import { formatNumber } from "../lib/format";
-import { getIngestionConfig, saveIngestionConfig } from "../api";
+import { clearAdminToken, getAdminToken, getIngestionConfig, saveIngestionConfig } from "../api";
 
 
 export default function SettingsView({ config, stats }) {
@@ -38,9 +38,32 @@ export default function SettingsView({ config, stats }) {
       </section>
 
       <section className="settings-section">
+        <div className="settings-heading"><ShieldCheck size={20} /><div><h2>管理访问</h2><span>浏览器管理令牌</span></div></div>
+        <div className={`connection-row ${getAdminToken() ? "ok" : "missing"}`}>
+          <KeyRound size={20} />
+          <div>
+            <strong>{getAdminToken() ? "本浏览器已保存管理令牌" : "本浏览器尚未保存管理令牌"}</strong>
+            <span>令牌保存在服务器 data/admin-token（权限 600），管理接口只接受携带该令牌的请求。</span>
+          </div>
+        </div>
+        <div className="ingestion-key-actions">
+          <button
+            type="button"
+            className="button"
+            onClick={() => {
+              clearAdminToken();
+              window.location.reload();
+            }}
+          >
+            <RefreshCw size={14} />更换管理令牌
+          </button>
+        </div>
+      </section>
+
+      <section className="settings-section">
         <div className="settings-heading"><Database size={20} /><div><h2>SQLite 数据库</h2><span>本地持久化</span></div></div>
         <dl className="settings-list">
-          <div><dt>文件位置</dt><dd>{config?.db_path || "data/media.db"}</dd></div>
+          <div><dt>存储方式</dt><dd>本地 SQLite 数据库</dd></div>
           <div><dt>媒体作品</dt><dd>{formatNumber(stats?.media?.total)}</dd></div>
           <div><dt>来源记录</dt><dd>{formatNumber(stats?.sources?.total)}</dd></div>
           <div><dt>导入批次</dt><dd>{formatNumber(stats?.imports)}</dd></div>

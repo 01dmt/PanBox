@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import html
 import re
+import threading
 import time
 from pathlib import Path
 from urllib.request import Request, urlopen
@@ -21,6 +22,32 @@ ALLOWED_IMAGE_HOST_RE = re.compile(r"^cdn\d+\.telesco\.pe$", re.IGNORECASE)
 ROOT_DIR = Path(__file__).resolve().parents[1]
 AVATAR_CACHE_DIR = ROOT_DIR / "data" / "avatar-cache"
 AVATAR_TTL_SECONDS = 7 * 24 * 60 * 60
+MAX_CACHE_FILES = 500
+# A missing avatar (private channel, deleted account, network hiccup) is
+# remembered briefly: without it every page load re-runs two outbound requests,
+# parking a threadpool worker for up to 16 s each time.
+FAILED_TTL_SECONDS = 10 * 60
+_LOCKS: dict[str, threading.Lock] = {}
+_LOCKS_GUARD = threading.Lock()
+_FAILED: dict[str, float] = {}
+
+
+def _username_lock(username: str) -> threading.Lock:
+    """One in-flight download per username, so a burst cannot multiply requests."""
+    with _LOCKS_GUARD:
+        return _LOCKS.setdefault(username.casefold(), threading.Lock())
+
+
+def _prune_cache(directory: Path) -> None:
+    try:
+        files = sorted(directory.glob("*.jpg"), key=lambda item: item.stat().st_mtime)
+    except OSError:
+        return
+    for stale in files[: max(len(files) - MAX_CACHE_FILES, 0)]:
+        try:
+            stale.unlink()
+        except OSError:
+            pass
 
 
 def normalize_channel_username(value: str | None) -> str | None:
@@ -81,8 +108,36 @@ def cache_channel_avatar(username: str | None, *, force: bool = False) -> Path |
     target = AVATAR_CACHE_DIR / f"{username.casefold()}.jpg"
     if target.exists() and not force and time.time() - target.stat().st_mtime < AVATAR_TTL_SECONDS:
         return target
+    if not force and _recently_failed(username):
+        return target if target.exists() else None
+    with _username_lock(username):
+        # Re-check under the lock: a concurrent request may have just finished.
+        if target.exists() and not force and time.time() - target.stat().st_mtime < AVATAR_TTL_SECONDS:
+            return target
+        if not force and _recently_failed(username):
+            return target if target.exists() else None
+        return _download_avatar(username, target, force=force)
+
+
+def _recently_failed(username: str) -> bool:
+    until = _FAILED.get(username.casefold())
+    if until is None:
+        return False
+    if until <= time.time():
+        _FAILED.pop(username.casefold(), None)
+        return False
+    return True
+
+
+def _remember_failure(username: str, target: Path) -> None:
+    if not target.exists():
+        _FAILED[username.casefold()] = time.time() + FAILED_TTL_SECONDS
+
+
+def _download_avatar(username: str, target: Path, *, force: bool) -> Path | None:
     remote = fetch_public_channel_avatar(username)
     if not remote:
+        _remember_failure(username, target)
         return target if target.exists() else None
     try:
         request = Request(remote, headers={"User-Agent": "Mozilla/5.0 (PanBox avatar cache)"})
@@ -90,7 +145,9 @@ def cache_channel_avatar(username: str | None, *, force: bool = False) -> Path |
             payload = response.read(5 * 1024 * 1024)
         if payload:
             target.write_bytes(payload)
+            _prune_cache(AVATAR_CACHE_DIR)
             return target
     except Exception:
+        _remember_failure(username, target)
         return target if target.exists() else None
     return target if target.exists() else None

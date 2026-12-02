@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeft,
   Check,
@@ -26,6 +26,8 @@ import {
 } from "lucide-react";
 import { getMediaDetail, checkResource } from "../api";
 import { displayMediaType, formatBytes, formatDate, formatNumber, posterUrl } from "../lib/format";
+import { openOrCopyLink } from "../lib/links";
+import { handleTabListKeyDown } from "../lib/a11y";
 
 const regionNames = new Intl.DisplayNames(["zh-CN"], { type: "region", style: "short" });
 
@@ -145,23 +147,31 @@ export default function Re0MovieDetail({
   const [toast, setToast] = useState("");
   const [showCandidates, setShowCandidates] = useState(false);
   const [candidateSearching, setCandidateSearching] = useState(false);
+  const detailAbortRef = useRef(null);
 
   const loadDetail = useCallback(async () => {
     if (!mediaId) return;
+    detailAbortRef.current?.abort();
+    const controller = new AbortController();
+    detailAbortRef.current = controller;
     try {
       setLoading(true);
       setError("");
-      const result = await getMediaDetail(mediaId);
+      const result = await getMediaDetail(mediaId, controller.signal);
       setItem(result);
     } catch (err) {
-      setError(err.message || "获取影视详情失败");
+      if (err?.name !== "AbortError") setError(err.message || "获取影视详情失败");
     } finally {
-      setLoading(false);
+      if (!controller.signal.aborted) setLoading(false);
     }
   }, [mediaId]);
 
   useEffect(() => {
     loadDetail();
+    return () => {
+      detailAbortRef.current?.abort();
+      detailAbortRef.current = null;
+    };
   }, [loadDetail]);
 
   const showToast = useCallback((msg) => {
@@ -447,7 +457,7 @@ export default function Re0MovieDetail({
 
           {/* Provider Tabs (Horizontal Capsules) */}
           <div className="re0-provider-tabs-container">
-            <div className="re0-provider-tabs" role="tablist" aria-label="网盘来源分类">
+            <div className="re0-provider-tabs" role="tablist" aria-label="网盘来源分类" onKeyDown={handleTabListKeyDown}>
               {providerTabs.map((tab) => {
                 const isSelected = activeTab === tab.id;
                 return (
@@ -521,7 +531,7 @@ export default function Re0MovieDetail({
                     className="re0-resource-card"
                     role="article"
                     tabIndex={0}
-                    onClick={() => source.url && window.open(source.url, "_blank", "noopener,noreferrer")}
+                    onClick={async () => { if (!source.url) return; try { await openOrCopyLink(source.url); } catch (error) { console.error(error); } }}
                   >
                     {/* Card Header: Publisher, Avatar, Date, Tag */}
                     <div className="re0-card-header">

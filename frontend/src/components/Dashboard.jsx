@@ -16,6 +16,7 @@ import {
 } from "lucide-react";
 import { getDashboardOverview, getIngestionRecord } from "../api";
 import { formatBytes, formatDateTime, formatNumber, maskedSource } from "../lib/format";
+import { useDialogFocus } from "../lib/a11y";
 
 const EVENT_STATUS = {
   imported: { label: "已入库", tone: "ok" },
@@ -356,28 +357,24 @@ function RecordDetail({ record, onClose, onOpenImports }) {
   const [error, setError] = useState("");
   const dialogRef = useRef(null);
 
+  useDialogFocus({ open: true, dialogRef, onClose });
+
   useEffect(() => {
     let alive = true;
+    const controller = new AbortController();
     setLoading(true);
     setError("");
-    getIngestionRecord(record.id)
+    getIngestionRecord(record.id, controller.signal)
       .then((payload) => { if (alive) setDetail(payload); })
-      .catch((nextError) => { if (alive) setError(nextError?.message || "详情加载失败"); })
+      .catch((nextError) => {
+        if (alive && nextError?.name !== "AbortError") setError(nextError?.message || "详情加载失败");
+      })
       .finally(() => { if (alive) setLoading(false); });
-    return () => { alive = false; };
+    return () => { alive = false; controller.abort(); };
   }, [record.id]);
 
-  useEffect(() => {
-    const onKeyDown = (event) => {
-      if (event.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", onKeyDown);
-    dialogRef.current?.focus();
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [onClose]);
-
   return (
-    <div className="dash-modal-backdrop" onPointerDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
+    <div className="dash-modal-backdrop" data-modal-overlay onPointerDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
       <section className="dash-modal" role="dialog" aria-modal="true" aria-labelledby="dash-detail-title" tabIndex={-1} ref={dialogRef}>
         <header className="dash-modal-head">
           <div>

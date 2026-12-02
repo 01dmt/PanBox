@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ChevronLeft, ChevronRight, RotateCcw, Search, X } from "lucide-react";
 import { formatNumber } from "../lib/format";
+import { handleTabListKeyDown } from "../lib/a11y";
 
 // RE0 排序维度 (最新更新 / TMDB 评分 / 年份新到旧)
 const SORT_OPTIONS = [
@@ -204,7 +205,7 @@ export default function Re0CatalogBrowser({
   return (
     <section className="re0-browser-panel" aria-label="影视分类筛选">
       {mode === "tv" && (
-        <div className="re0-category-tabs" role="tablist" aria-label="剧集大分类">
+        <div className="re0-category-tabs" role="tablist" aria-label="剧集大分类" onKeyDown={handleTabListKeyDown}>
           {TV_CATEGORIES.map(([catKey, catLabel]) => {
             const isSelected = (filters.category || "all") === catKey;
             return (
@@ -212,8 +213,11 @@ export default function Re0CatalogBrowser({
                 key={catKey}
                 type="button"
                 role="tab"
+                id={`tv-category-tab-${catKey}`}
+                tabIndex={isSelected ? 0 : -1}
                 className={`re0-category-tab ${isSelected ? "active" : ""}`}
                 aria-selected={isSelected}
+                aria-controls="tv-category-panel"
                 onClick={() => onChange({ category: catKey, genre: "all", page: 1 })}
               >
                 {catLabel}
@@ -223,7 +227,7 @@ export default function Re0CatalogBrowser({
         </div>
       )}
 
-      <div className="re0-browser-rows">
+      <div className="re0-browser-rows" id={mode === "tv" ? "tv-category-panel" : undefined} role={mode === "tv" ? "tabpanel" : undefined}>
         <ChipRow
           label="类型"
           value={filters.genre || "all"}

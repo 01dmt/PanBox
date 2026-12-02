@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-labelledby="title desc">
+  <title id="title">PanBox 影视盒子图标</title>
+  <desc id="desc">深色圆角方形中的金色影视收纳盒与播放标记</desc>
+  <rect width="64" height="64" rx="16" fill="#111119"/>
+  <rect x="11" y="15" width="42" height="13" rx="4" fill="#f0b100"/>
+  <rect x="14" y="24" width="36" height="27" rx="5" fill="#d08700"/>
+  <path d="M14 29h36" stroke="#111119" stroke-opacity=".34" stroke-width="3"/>
+  <path d="M21 19h4M30 19h4M39 19h4" stroke="#111119" stroke-linecap="round" stroke-width="3"/>
+  <rect x="22" y="32" width="20" height="14" rx="3" fill="#111119"/>
+  <path d="m30 35 7 4-7 4z" fill="#f0b100"/>
+</svg>

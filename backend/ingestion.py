@@ -6,13 +6,16 @@ import re
 import sqlite3
 import threading
 import uuid
+import os
+import queue
+import time
 from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import urlsplit
 
 from .importers import detect_source_kind, iter_sources
 from .repository import import_content, save_candidates
-from .resource_metadata import clean_person_name
+from .resource_metadata import clean_person_name, redact
 from .resource_pages import expand_resource_pages
 from .schema import connect, init_db
 from .share115 import Share115Client, Share115Error
@@ -31,7 +34,7 @@ logger = logging.getLogger(__name__)
 
 _INIT_LOCK = threading.Lock()
 _WORKER_LOCK = threading.Lock()
-_WORKERS: set[str] = set()
+_WORKERS: dict[str, "IngestionTaskQueue"] = {}
 _PROCESSING_LOCK = threading.Lock()
 _PROCESSING_EVENTS: set[str] = set()
 _PERSON_RESOURCE_CHANNEL_USERNAME = "lsp115"
@@ -40,6 +43,161 @@ _PERSON_LABEL_MARKERS = "🎂🏠📚🔖🤖🔍✈️📎🍿🍄"
 # Retryable validation failures back off to one hour; after ~7 days of real
 # attempts the link stops auto-retrying and stays inspectable as `error`.
 VALIDATION_MAX_ATTEMPTS = 168
+
+
+class QueueFullError(RuntimeError):
+    """Raised when accepting another background ingestion would exceed bounds."""
+
+
+class IngestionTaskQueue:
+    """Small durable-aware queue with fixed workers and bounded admission.
+
+    The event and link rows are persisted before a task is submitted.  If the
+    process stops, the next startup's retry scan finds queued/pending rows and
+    resubmits them; no unbounded daemon thread is created per webhook.
+    """
+
+    def __init__(self, db_path=None, *, workers: int | None = None, max_pending: int | None = None):
+        self.db_path = db_path
+        self.worker_count = max(1, int(workers or os.getenv("MEDIA_INGESTION_WORKERS", "4")))
+        capacity = int(max_pending or os.getenv("MEDIA_INGESTION_QUEUE_SIZE", "64"))
+        self.max_pending = max(self.worker_count, capacity)
+        self._queue: queue.Queue[tuple[str | None, Any, tuple, dict]] = queue.Queue(maxsize=self.max_pending)
+        self._stop = threading.Event()
+        self._accepting = True
+        self._active = 0
+        self._task_keys: set[str] = set()
+        self._lock = threading.Lock()
+        self._metrics = {"accepted": 0, "deduplicated": 0, "completed": 0,
+                         "failed": 0, "rejected": 0}
+        # These are a fixed, bounded set of daemon workers rather than one
+        # daemon per request.  The FastAPI lifespan still performs an explicit
+        # graceful shutdown; daemon mode also keeps direct library/test users
+        # from being held hostage when they never create an app lifespan.
+        self._threads = [threading.Thread(target=self._run, name=f"panbox-ingestion-{i}", daemon=True)
+                         for i in range(self.worker_count)]
+        for thread in self._threads:
+            thread.start()
+
+    def _run(self):
+        while not self._stop.is_set() or not self._queue.empty():
+            try:
+                task_key, fn, args, kwargs = self._queue.get(timeout=0.2)
+            except queue.Empty:
+                continue
+            with self._lock:
+                self._active += 1
+            try:
+                fn(*args, **kwargs)
+            except Exception:
+                with self._lock:
+                    self._metrics["failed"] += 1
+                logger.exception("后台入库任务失败 task=%s", getattr(fn, "__name__", "unknown"))
+            else:
+                with self._lock:
+                    self._metrics["completed"] += 1
+            finally:
+                with self._lock:
+                    self._active -= 1
+                    if task_key:
+                        self._task_keys.discard(task_key)
+                self._queue.task_done()
+
+    def submit(self, fn, *args, task_key: str | None = None, **kwargs) -> bool:
+        with self._lock:
+            if not self._accepting:
+                self._metrics["rejected"] += 1
+                raise QueueFullError("后台入库队列正在关闭，请稍后重试。")
+            if task_key and task_key in self._task_keys:
+                # A retry scan can overlap a slow validation task. Treat the
+                # second admission as an idempotent no-op rather than placing
+                # the same event in the bounded queue again.
+                self._metrics["deduplicated"] += 1
+                return False
+            if task_key:
+                self._task_keys.add(task_key)
+            # Keep admission and the accepting-state check atomic with respect
+            # to shutdown.  Otherwise shutdown could flip _accepting after
+            # the check but before put_nowait(), leaving work stranded in a
+            # queue whose workers are already being joined.
+            try:
+                self._queue.put_nowait((task_key, fn, args, kwargs))
+            except queue.Full as exc:
+                if task_key:
+                    self._task_keys.discard(task_key)
+                self._metrics["rejected"] += 1
+                raise QueueFullError("后台入库队列已满，请稍后重试。") from exc
+            self._metrics["accepted"] += 1
+        return True
+
+    def stats(self) -> dict[str, int | bool]:
+        with self._lock:
+            return {"running": self._active, "pending": self._queue.qsize(),
+                    "capacity": self.max_pending, "workers": self.worker_count,
+                    "accepting": self._accepting, **self._metrics}
+
+    def is_accepting(self) -> bool:
+        with self._lock:
+            return self._accepting
+
+    def wait_for_stop(self, timeout: float) -> bool:
+        """Return whether shutdown was requested during the wait."""
+        return self._stop.wait(max(float(timeout), 0.0))
+
+    def wait_idle(self, timeout: float = 10.0) -> bool:
+        """Wait until queued and active work has drained (mainly for shutdown/tests)."""
+        deadline = time.monotonic() + max(float(timeout), 0.0)
+        while time.monotonic() < deadline:
+            with self._lock:
+                if self._active == 0 and self._queue.unfinished_tasks == 0:
+                    return True
+            # Do not use Event.wait here: after shutdown the event is set and
+            # that would turn this into a busy loop until the timeout expires.
+            time.sleep(0.02)
+        with self._lock:
+            return self._active == 0 and self._queue.unfinished_tasks == 0
+
+    def shutdown(self, timeout: float = 10.0) -> None:
+        with self._lock:
+            self._accepting = False
+        self._stop.set()
+        deadline = datetime.now().timestamp() + max(float(timeout), 0.0)
+        for thread in self._threads:
+            remaining = max(0.0, deadline - datetime.now().timestamp())
+            thread.join(remaining)
+
+
+def get_task_queue(db_path=None) -> IngestionTaskQueue:
+    key = str(db_path or "default")
+    with _WORKER_LOCK:
+        queue_instance = _WORKERS.get(key)
+        if queue_instance is None:
+            queue_instance = IngestionTaskQueue(db_path)
+            _WORKERS[key] = queue_instance
+        return queue_instance
+
+
+def shutdown_task_queue(db_path=None, timeout: float = 10.0) -> None:
+    key = str(db_path or "default")
+    with _WORKER_LOCK:
+        # Stop the scheduler first. Otherwise it can wake while the worker
+        # queue is shutting down and submit a new retry into a queue that is
+        # no longer accepting work.
+        queue_instances = [_WORKERS.pop(key + ":scheduler", None), _WORKERS.pop(key, None)]
+    for queue_instance in queue_instances:
+        if queue_instance:
+            queue_instance.shutdown(timeout)
+
+
+def task_queue_stats(db_path=None) -> dict[str, int | bool]:
+    key = str(db_path or "default")
+    with _WORKER_LOCK:
+        queue_instance = _WORKERS.get(key)
+    return queue_instance.stats() if queue_instance else {
+        "running": 0, "pending": 0, "capacity": 0, "workers": 0,
+        "accepting": False, "accepted": 0, "deduplicated": 0,
+        "completed": 0, "failed": 0, "rejected": 0,
+    }
 
 
 def _is_person_resource_channel(source: dict[str, Any]) -> bool:
@@ -183,6 +341,19 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+def _safe_persisted_error(value: Exception | str, limit: int = 300) -> str:
+    """Keep operator-facing failure text useful without storing secrets/paths.
+
+    Detailed exceptions remain in the structured application log. Database
+    status fields are intentionally short-lived business diagnostics and must
+    not become a second channel for URLs, credentials, or host paths.
+    """
+    text = redact(str(value or "")).strip()
+    text = re.sub(r"(?i)(?:https?|file)://[^\s]+", "[外部地址]", text)
+    text = re.sub(r"(?<![\w])(?:/Users/|/home/|/mnt/|/tmp/|[A-Za-z]:[\\/])[^\s]+", "[本地路径]", text)
+    return text[:limit] or "处理失败，请查看服务日志。"
+
+
 def _event_id() -> str:
     return f"ing_{uuid.uuid4().hex}"
 
@@ -265,8 +436,16 @@ def receive(body: dict[str, Any], db_path=None, *, background: bool = True, auto
                 return {"accepted": True, "id": existing["id"], "event_id": event_id, "status": existing["status"], "duplicate": True}
             raise sqlite3.IntegrityError("ingestion event was ignored but could not be read")
     if background:
-        thread = threading.Thread(target=process, args=(ingestion_id, text, db_path), kwargs={"auto_match": auto_match}, daemon=True)
-        thread.start()
+        try:
+            get_task_queue(db_path).submit(
+                process, ingestion_id, text, db_path,
+                auto_match=auto_match, task_key=f"event:{ingestion_id}"
+            )
+        except QueueFullError:
+            with connect(db_path) as db:
+                db.execute("UPDATE ingestion_events SET status='queued', error=? WHERE id=?",
+                           ("后台入库队列已满，请稍后重试。", ingestion_id))
+            raise
         return {"accepted": True, "id": ingestion_id, "event_id": event_id, "status": "queued", "duplicate": False}
     process(ingestion_id, text, db_path, auto_match=auto_match)
     with connect(db_path) as db:
@@ -286,12 +465,12 @@ def _validation_error(exc: Exception) -> tuple[str, bool]:
         terminal = (not exc.risk_control) and (
             bool(exc.terminal) or exc.errno in {4100008, 4100009, 4100010, 4100012} or "HTTP 404" in str(exc)
         )
-        return str(exc)[:300], terminal
+        return _safe_persisted_error(exc), terminal
     if isinstance(exc, Share123Error):
-        return str(exc)[:300], exc.terminal
+        return _safe_persisted_error(exc), exc.terminal
     if isinstance(exc, ShareGuangyaError):
-        return str(exc)[:300], exc.terminal
-    return str(exc)[:300], False
+        return _safe_persisted_error(exc), exc.terminal
+    return _safe_persisted_error(exc), False
 
 
 def _validate_source(source) -> tuple[str, str | None, bool]:
@@ -499,7 +678,7 @@ def process(ingestion_id: str, text: str, db_path=None, *, auto_match: bool = Tr
         _refresh_channel_avatar(ingestion_id, event_source, db_path)
     except Exception as exc:
         with connect(db_path) as db:
-            db.execute("UPDATE ingestion_events SET status='failed', error=?, processed_at=? WHERE id=?", (str(exc)[:500], _now(), ingestion_id))
+            db.execute("UPDATE ingestion_events SET status='failed', error=?, processed_at=? WHERE id=?", (_safe_persisted_error(exc, 500), _now(), ingestion_id))
 
 
 def retry_pending_validations(limit: int = 100, db_path=None) -> dict[str, int]:
@@ -531,28 +710,61 @@ def retry_pending_validations(limit: int = 100, db_path=None) -> dict[str, int]:
             }
         sources = [source for source in sources if source.source_key in pending_keys]
         if sources:
-            threading.Thread(target=_validate_and_import, args=(row["id"], expanded, sources, db_path), daemon=True).start()
-            queued += 1
+            try:
+                admitted = get_task_queue(db_path).submit(
+                    _validate_and_import, row["id"], expanded, sources, db_path,
+                    task_key=f"event:{row['id']}"
+                )
+                queued += int(admitted)
+            except QueueFullError:
+                break
     return {"queued": queued}
 
 
 def start_validation_worker(db_path=None, interval: float = 30.0) -> None:
-    """Start one lightweight retry loop per database, if the server is running."""
+    """Start bounded workers and a stoppable retry scheduler per database."""
+    get_task_queue(db_path)
     key = str(db_path or "default")
     with _WORKER_LOCK:
-        if key in _WORKERS:
+        # A single scheduler is enough; task execution remains bounded by the
+        # queue's fixed worker pool.
+        scheduler_key = key + ":scheduler"
+        if scheduler_key in _WORKERS:
             return
-        _WORKERS.add(key)
+        scheduler = IngestionTaskQueue(db_path, workers=1, max_pending=2)
+        _WORKERS[scheduler_key] = scheduler
 
-    def worker() -> None:
-        while True:
+    # Recover durable work immediately. The scheduler below is only for future
+    # due retries, not for work accepted by a previous process.
+    try:
+        resume_queued_ingestions(100, db_path)
+        retry_pending_validations(100, db_path)
+    except Exception:
+        logger.exception("启动时恢复入库任务失败 db=%s", db_path)
+
+    def schedule() -> None:
+        while scheduler.is_accepting() and not scheduler.wait_for_stop(max(5.0, interval)):
             try:
+                # Keep draining both work accepted before a restart and links
+                # whose durable retry time has arrived. Both helpers are
+                # bounded by the main queue's admission limit.
+                resume_queued_ingestions(100, db_path)
                 retry_pending_validations(100, db_path)
             except Exception:
-                pass
-            threading.Event().wait(max(5.0, interval))
+                logger.exception("入库校验重试调度失败 db=%s", db_path)
+    scheduler.submit(schedule)
 
-    threading.Thread(target=worker, name="panbox-validation-worker", daemon=True).start()
+
+def known_channel_username(username: str, db_path=None) -> bool:
+    """Whether a channel username ever delivered a message to this instance."""
+    if not username:
+        return False
+    with connect(db_path) as db:
+        row = db.execute(
+            "SELECT 1 FROM ingestion_events WHERE lower(ltrim(channel_username,'@')) = lower(?) LIMIT 1",
+            (username,),
+        ).fetchone()
+    return bool(row)
 
 
 def get_event(ingestion_id: str, db_path=None) -> dict[str, Any] | None:
@@ -586,9 +798,39 @@ def reprocess_ignored(limit: int = 100, db_path=None) -> dict[str, int]:
             """,
             (bounded,),
         ).fetchall()
+    queued = 0
     for row in rows:
-        threading.Thread(target=process, args=(row["id"], row["raw_text"], db_path), daemon=True).start()
-    return {"queued": len(rows)}
+        try:
+            admitted = get_task_queue(db_path).submit(
+                process, row["id"], row["raw_text"], db_path,
+                task_key=f"event:{row['id']}"
+            )
+            queued += int(admitted)
+        except QueueFullError:
+            break
+    return {"queued": queued}
+
+
+def resume_queued_ingestions(limit: int = 100, db_path=None) -> dict[str, int]:
+    """Re-submit events accepted before a process restart."""
+    bounded = min(max(int(limit), 1), 250)
+    with connect(db_path) as db:
+        rows = db.execute(
+            "SELECT id, raw_text FROM ingestion_events "
+            "WHERE status='queued' ORDER BY received_at LIMIT ?",
+            (bounded,),
+        ).fetchall()
+    queued = 0
+    for row in rows:
+        try:
+            admitted = get_task_queue(db_path).submit(
+                process, row["id"], row["raw_text"], db_path,
+                task_key=f"event:{row['id']}"
+            )
+            queued += int(admitted)
+        except QueueFullError:
+            break
+    return {"queued": queued}
 
 
 RETRYABLE_LINK_STATUSES = ("invalid", "error", "pending_validation")
@@ -630,9 +872,13 @@ def retry_ingestion_event(ingestion_id: str, db_path=None) -> dict[str, Any]:
         source for source in iter_sources(expanded, detect_source_kind(expanded), person_context=person_context, **_channel_parse_kwargs(dict(row)))
         if source.source_key in target_keys
     ]
+    admitted = 0
     if sources:
-        threading.Thread(target=_validate_and_import, args=(ingestion_id, expanded, sources, db_path), daemon=True).start()
-    return {"queued": len(sources)}
+        admitted = int(get_task_queue(db_path).submit(
+            _validate_and_import, ingestion_id, expanded, sources, db_path,
+            task_key=f"event:{ingestion_id}"
+        ))
+    return {"queued": admitted}
 
 
 def retry_failed_ingestions(limit: int = 100, db_path=None) -> dict[str, int]:

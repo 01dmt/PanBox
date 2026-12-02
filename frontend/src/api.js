@@ -1,11 +1,62 @@
+const ADMIN_TOKEN_KEY = "panbox.admin-token";
+export const ADMIN_REQUIRED_EVENT = "panbox:admin-required";
+
+export function getAdminToken() {
+  try {
+    return localStorage.getItem(ADMIN_TOKEN_KEY) || "";
+  } catch {
+    return "";
+  }
+}
+
+export function setAdminToken(value) {
+  try {
+    localStorage.setItem(ADMIN_TOKEN_KEY, String(value || ""));
+  } catch {
+    /* private mode: the token then lives for this page load only */
+  }
+}
+
+export function clearAdminToken() {
+  try {
+    localStorage.removeItem(ADMIN_TOKEN_KEY);
+  } catch {
+    /* ignore */
+  }
+}
+
 async function request(path, options = {}) {
-  const response = await fetch(path, {
+  const { timeoutMs = 15000, signal, ...fetchOptions } = options;
+  const token = getAdminToken();
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const abort = () => controller.abort();
+  if (signal) {
+    if (signal.aborted) controller.abort();
+    else signal.addEventListener("abort", abort, { once: true });
+  }
+  let response;
+  try {
+    response = await fetch(path, {
+    ...fetchOptions,
     headers: {
       "Content-Type": "application/json",
-      ...(options.headers || {}),
+      ...(token ? { "X-Admin-Token": token } : {}),
+      ...(fetchOptions.headers || {}),
     },
-    ...options,
-  });
+    signal: controller.signal,
+    });
+  } catch (error) {
+    if (error?.name === "AbortError") {
+      const abortError = new Error(signal?.aborted ? "请求已取消。" : "请求超时，请稍后重试。");
+      abortError.name = "AbortError";
+      throw abortError;
+    }
+    throw new Error("网络请求失败，请检查服务是否运行。");
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", abort);
+  }
   const contentType = response.headers.get("content-type") || "";
   if (response.status === 204) return {};
   if (!contentType.includes("application/json")) {
@@ -18,7 +69,17 @@ async function request(path, options = {}) {
   const payload = await response.json().catch(() => null);
   if (payload === null) throw new Error("服务返回了无法解析的数据");
   if (!response.ok) {
-    throw new Error(payload.error || payload.detail || `请求失败 (${response.status})`);
+    if (payload.code === "admin_token_required") {
+      window.dispatchEvent(new CustomEvent(ADMIN_REQUIRED_EVENT));
+      throw new Error("需要管理访问令牌：请读取服务器上的 data/admin-token 文件后粘贴。");
+    }
+    const message =
+      typeof payload.error === "string"
+        ? payload.error
+        : typeof payload.detail === "string"
+          ? payload.detail
+          : `请求失败 (${response.status})`;
+    throw new Error(message);
   }
   return payload;
 }
@@ -47,16 +108,16 @@ export function getImports() {
   return request("/api/imports?limit=100");
 }
 
-export function getIngestionRecords(status, query) {
+export function getIngestionRecords(status, query, signal) {
   const filters = [];
   if (status && status !== "all") filters.push(`status=${encodeURIComponent(status)}`);
   if (query) filters.push(`q=${encodeURIComponent(query)}`);
   const suffix = filters.length ? `&${filters.join("&")}` : "";
-  return request(`/api/ingestion/records?limit=100${suffix}`);
+  return request(`/api/ingestion/records?limit=100${suffix}`, { signal });
 }
 
-export function getIngestionRecord(ingestionId) {
-  return request(`/api/ingestion/records/${encodeURIComponent(ingestionId)}`);
+export function getIngestionRecord(ingestionId, signal) {
+  return request(`/api/ingestion/records/${encodeURIComponent(ingestionId)}`, { signal });
 }
 
 export function reprocessIgnoredIngestion(limit = 100) {
@@ -85,8 +146,8 @@ export function getMedia(params, signal) {
   return request(`/api/media?${query.toString()}`, { signal });
 }
 
-export function getMediaDetail(mediaId) {
-  return request(`/api/media/${mediaId}`);
+export function getMediaDetail(mediaId, signal) {
+  return request(`/api/media/${mediaId}`, { signal });
 }
 
 
@@ -112,8 +173,19 @@ export function getResourceFilters() {
   return request("/api/resources/filters");
 }
 
-export function getResourceDetail(resourceId) {
-  return request(`/api/resources/${resourceId}`);
+export function getResourceDetail(resourceId, signal) {
+  return request(`/api/resources/${resourceId}`, { signal });
+}
+
+/**
+ * Explicit reveal of one share link (admin API).
+ *
+ * Resource lists and details only carry masked links; the full URL and access
+ * code come from this dedicated call, which the server records in its audit
+ * log. Call it when the operator actually copies/opens a link.
+ */
+export function getResourceAccess(resourceId) {
+  return request(`/api/resources/${resourceId}/access`);
 }
 
 export function updateResource(resourceId, values) {
@@ -144,7 +216,7 @@ export function importText(name, content, kind = "auto") {
 export function searchCandidates(mediaId) {
   return request(`/api/media/${mediaId}/candidates`, {
     method: "POST",
-    body: JSON.stringify({ auto_link: false, refresh_share: true }),
+    body: JSON.stringify({ auto_link: false }),
   });
 }
 

@@ -1,18 +1,26 @@
 from __future__ import annotations
 
 import json
+import os
 import tempfile
-import threading
 import unittest
-from http.server import ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
 from urllib.error import HTTPError
-from urllib.request import urlopen
+from urllib.request import Request, urlopen
 
+from backend.admin_access import parse_admin_networks
+from backend.api_auth import AdminAuth
+from backend.fastapi_app import create_app
 from backend.repository import get_media_filters, get_stats, list_media
 from backend.schema import connect, init_db
-from backend.server import MediaRequestHandler
+
+try:
+    from live_server import live_server
+except ImportError:  # pragma: no cover
+    from tests.live_server import live_server
+
+ADMIN_TOKEN = "media-filter-admin-token-0123456789"
 
 
 class MediaFilterTests(unittest.TestCase):
@@ -167,24 +175,35 @@ class MediaFilterTests(unittest.TestCase):
         self.assertEqual(get_stats(db)["media"]["with_sources"], 0)
 
     def test_http_filter_options_and_combined_filters(self):
-        handler = type("TestHandler", (MediaRequestHandler,), {"db_path": self.db, "log_message": lambda *args: None})
-        server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        base = f"http://127.0.0.1:{server.server_port}"
-        try:
-            with urlopen(base + "/api/media/filters") as response:
+        app = create_app(
+            self.db,
+            static_dir=Path(self.temp.name) / "dist",
+            admin_auth=AdminAuth(
+                token=ADMIN_TOKEN,
+                token_source="env",
+                networks=parse_admin_networks("127.0.0.1/32"),
+            ),
+            start_worker=False,
+            ingestion_config_path=Path(self.temp.name) / "ingestion.json",
+        )
+        headers = {"X-Admin-Token": ADMIN_TOKEN}
+        with live_server(app) as base:
+            def fetch(path, **extra):
+                request_headers = dict(headers)
+                request_headers.update(extra)
+                return urlopen(Request(base + path, headers=request_headers), timeout=10)
+
+            with fetch("/api/media/filters") as response:
                 self.assertIn(2019, json.load(response)["years"])
-            with urlopen(base + "/api/media?availability=available&source=115&quality=2160P&hdr=dv&year=2020s&country=US&genre=10765") as response:
+            with fetch("/api/media?availability=available&source=115&quality=2160P&hdr=dv&year=2020s&country=US&genre=10765") as response:
                 result = json.load(response)
             self.assertEqual([item["id"] for item in result["items"]], [2])
             with self.assertRaises(HTTPError) as error:
-                urlopen(base + "/api/media?year=invalid")
+                fetch("/api/media?year=invalid")
             self.assertEqual(error.exception.code, 400)
-        finally:
-            server.shutdown()
-            server.server_close()
-            thread.join()
+            with self.assertRaises(HTTPError) as error:
+                urlopen(base + "/api/media/filters", timeout=10)
+            self.assertEqual(error.exception.code, 401)
 
 
 if __name__ == "__main__":

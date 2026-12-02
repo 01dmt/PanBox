@@ -25,6 +25,8 @@ import {
   posterUrl,
 } from "../lib/format";
 import TmdbSearch from "./TmdbSearch";
+import { openOrCopyLink } from "../lib/links";
+import { handleTabListKeyDown, useDialogFocus } from "../lib/a11y";
 
 
 function parseJson(value, fallback = []) {
@@ -42,7 +44,7 @@ function importMethodLabel(source) {
   if (name.startsWith("webhook:")) return "Webhook 实时入库";
   if (name.startsWith("telegram:")) return "Telegram 导出导入";
   if (name === "browser-import.txt") return "网页手动导入";
-  if (source.import_source_path) return "本地文件导入";
+  if (source.is_local_file) return "本地文件导入";
   return "批量导入";
 }
 
@@ -107,7 +109,7 @@ function SourceRow({ source, readOnly = false, onHover }) {
       </div>
       {!readOnly && <div className="source-actions">
       {isCloudShare ? (
-        <button type="button" className="icon-only" onClick={() => window.open(source.url, "_blank", "noopener,noreferrer")} title={`打开 ${source.provider || source.source_type} 链接`}>
+        <button type="button" className="icon-only" onClick={async () => { try { await openOrCopyLink(source.url); } catch (error) { console.error(error); } }} title={`打开 ${source.provider || source.source_type} 链接`}>
           <ExternalLink size={15} />
         </button>
       ) : (
@@ -278,18 +280,18 @@ function EpisodeResourceGroup({ sources, seasonsJson }) {
       ? `已拥有 ${ownedEpisodes.size} 集（${compressEpisodeRanges(ownedEpisodes)}）`
       : packCount ? "整季资源（TMDB 集数未知）" : "暂无集数资源";
   return <div className="season-resources">
-    <div className="season-tabs" role="tablist" aria-label="选择季度">
-      {seasons.map((season, index) => <button key={String(season.season)} type="button" role="tab" aria-selected={String(index) === active} className={String(index) === active ? "active" : ""} onClick={() => setActive(String(index))}>
+    <div className="season-tabs" role="tablist" aria-label="选择季度" onKeyDown={handleTabListKeyDown}>
+      {seasons.map((season, index) => <button key={String(season.season)} type="button" role="tab" id={`season-tab-${index}`} aria-controls="season-resource-panel" tabIndex={String(index) === active ? 0 : -1} aria-selected={String(index) === active} className={String(index) === active ? "active" : ""} onClick={() => setActive(String(index))}>
         {season.season === null ? "未分类" : `第 ${season.season}${season.seasonEnd ? `-${season.seasonEnd}` : ""} 季`} <small>{season.packs.length ? `${season.packs.length} 整季` : ""}{season.packs.length && season.episodes.length ? " · " : ""}{season.episodes.length ? `${season.episodes.length} 集` : ""}</small>
       </button>)}
     </div>
-    {group && group.season != null ? <>
+    {group && group.season != null ? <div id="season-resource-panel" role="tabpanel" aria-labelledby={`season-tab-${Number(active)}`}>
       <p className="season-summary">
         {tmdbTotal ? `TMDB 共 ${tmdbTotal} 集` : "TMDB 集数未知"} · {ownedSummary}
         {packCount && ownedEpisodes.size ? ` · ${packCount} 个整季包` : ""}
       </p>
       <EpisodeCoverageGrid group={group} tmdbTotal={tmdbTotal} spotlight={spotlight} />
-    </> : null}
+    </div> : null}
     {group?.packs.length ? <div className="season-resource-block"><h4>整季资源</h4>{group.packs.map((source) => <SourceRow source={source} key={source.id} onHover={setSpotlight} />)}</div> : null}
     {group?.episodes.length ? <div className="season-resource-block"><h4>单集资源</h4>{[...group.episodes].sort((a, b) => (a.episode ?? 0) - (b.episode ?? 0)).map((source) => <SourceRow source={source} key={source.id} onHover={setSpotlight} />)}</div> : null}
     {!group?.packs.length && !group?.episodes.length ? <p className="source-empty">该季暂无资源</p> : null}
@@ -449,6 +451,9 @@ export default function Inspector({
   const [form, setForm] = useState({ title: "", year: "", media_type: "unknown" });
   const [manual, setManual] = useState({ tmdb_id: "", media_type: "movie" });
   const scrollRef = useRef(null);
+  const dialogRef = useRef(null);
+
+  useDialogFocus({ open: Boolean(mobileOpen), dialogRef, onClose });
 
   useLayoutEffect(() => {
     scrollRef.current?.scrollTo({ top: 0, left: 0 });
@@ -483,7 +488,14 @@ export default function Inspector({
   }
 
   return (
-    <aside className={`inspector ${mobileOpen ? "mobile-open" : ""}`} aria-label="媒体详情">
+    <aside
+      ref={dialogRef}
+      className={`inspector ${mobileOpen ? "mobile-open" : ""}`}
+      role={mobileOpen ? "dialog" : undefined}
+      aria-modal={mobileOpen ? "true" : undefined}
+      aria-label="媒体详情"
+      tabIndex={mobileOpen ? -1 : undefined}
+    >
       <div className="sheet-handle" />
       <div className="inspector-head">
         <div>

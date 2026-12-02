@@ -21,6 +21,7 @@ import {
 } from "lucide-react";
 import { getIngestionRecord, getIngestionRecords, importText, reprocessIgnoredIngestion, retryFailedIngestions, retryIngestionRecord } from "../api";
 import { formatDateTime, formatNumber } from "../lib/format";
+import { useDialogFocus } from "../lib/a11y";
 
 const SOURCE_LABELS = { telegram: "Telegram", discord: "Discord", webhook: "Webhook" };
 const INGESTION_STATUS_LABELS = {
@@ -126,6 +127,21 @@ export default function ImportView({ onImported, manualOpen, onCloseManual, init
   const reprocessNoticeTimer = useRef(null);
   const toastTimer = useRef(null);
   const inputRef = useRef(null);
+  const recordDialogRef = useRef(null);
+  const manualDialogRef = useRef(null);
+  const recordsAbortRef = useRef(null);
+  const detailAbortRef = useRef(null);
+
+  useDialogFocus({
+    open: Boolean(selectedRecord),
+    dialogRef: recordDialogRef,
+    onClose: () => setSelectedRecord(null),
+  });
+  useDialogFocus({
+    open: manualOpen,
+    dialogRef: manualDialogRef,
+    onClose: () => { if (!busy) onCloseManual(); },
+  });
 
   const showToast = useCallback((tone, text, duration = 3600) => {
     setToast({ tone, text });
@@ -136,19 +152,24 @@ export default function ImportView({ onImported, manualOpen, onCloseManual, init
   useEffect(() => () => {
     window.clearTimeout(reprocessNoticeTimer.current);
     window.clearTimeout(toastTimer.current);
+    recordsAbortRef.current?.abort();
+    detailAbortRef.current?.abort();
   }, []);
 
   const refresh = useCallback(async () => {
+    recordsAbortRef.current?.abort();
+    const controller = new AbortController();
+    recordsAbortRef.current = controller;
     setRecordsLoading(true);
     try {
-      const payload = await getIngestionRecords(statusFilter, search);
+      const payload = await getIngestionRecords(statusFilter, search, controller.signal);
       setRecords(payload.items || []);
       setTodayCount(payload.today_count || 0);
       setRecordsError("");
     } catch (nextError) {
-      setRecordsError(nextError.message);
+      if (nextError?.name !== "AbortError") setRecordsError(nextError.message);
     } finally {
-      setRecordsLoading(false);
+      if (!controller.signal.aborted) setRecordsLoading(false);
     }
   }, [statusFilter, search]);
 
@@ -166,17 +187,6 @@ export default function ImportView({ onImported, manualOpen, onCloseManual, init
     setResult(null);
     setError("");
   }, [manualOpen]);
-
-  useEffect(() => {
-    if (!selectedRecord && !manualOpen) return undefined;
-    const onKeyDown = (event) => {
-      if (event.key !== "Escape") return;
-      if (selectedRecord) setSelectedRecord(null);
-      else if (!busy) onCloseManual();
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [busy, manualOpen, onCloseManual, selectedRecord]);
 
   const resetFilters = () => {
     setSearchInput("");
@@ -293,14 +303,17 @@ export default function ImportView({ onImported, manualOpen, onCloseManual, init
   };
 
   const openRecord = async (record) => {
+    detailAbortRef.current?.abort();
+    const controller = new AbortController();
+    detailAbortRef.current = controller;
     setDetailLoading(true);
     setCopied(false);
     try {
-      setSelectedRecord(await getIngestionRecord(record.id));
+      setSelectedRecord(await getIngestionRecord(record.id, controller.signal));
     } catch (nextError) {
-      showToast("error", `加载消息明细失败：${nextError.message}`, 5000);
+      if (nextError?.name !== "AbortError") showToast("error", `加载消息明细失败：${nextError.message}`, 5000);
     } finally {
-      setDetailLoading(false);
+      if (!controller.signal.aborted) setDetailLoading(false);
     }
   };
 
@@ -496,16 +509,16 @@ export default function ImportView({ onImported, manualOpen, onCloseManual, init
       </div>
 
       {detailLoading ? (
-        <div className="record-detail-backdrop" role="presentation">
-          <section className="record-detail-modal record-detail-loading" role="dialog" aria-modal="true" aria-label="加载消息明细">
+        <div className="record-detail-backdrop" data-modal-overlay role="presentation">
+          <section ref={recordDialogRef} className="record-detail-modal record-detail-loading" role="dialog" aria-modal="true" aria-label="加载消息明细" tabIndex={-1}>
             <LoaderCircle size={24} className="spin" />正在加载消息明细
           </section>
         </div>
       ) : null}
 
       {selectedRecord ? (
-        <div className="record-detail-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setSelectedRecord(null); }}>
-          <section className="record-detail-modal" role="dialog" aria-modal="true" aria-labelledby="record-detail-title">
+        <div className="record-detail-backdrop" data-modal-overlay role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setSelectedRecord(null); }}>
+          <section ref={recordDialogRef} className="record-detail-modal" role="dialog" aria-modal="true" aria-labelledby="record-detail-title" tabIndex={-1}>
             <header className="record-detail-head">
               <div className="record-detail-heading">
                 <ChannelAvatar url={selectedRecord.channel_avatar_url} size={48} />
@@ -599,8 +612,8 @@ export default function ImportView({ onImported, manualOpen, onCloseManual, init
       ) : null}
 
       {manualOpen ? (
-        <div className="manual-import-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget && !busy) onCloseManual(); }}>
-          <section className="manual-import-modal" role="dialog" aria-modal="true" aria-labelledby="manual-import-title">
+        <div className="manual-import-backdrop" data-modal-overlay role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget && !busy) onCloseManual(); }}>
+          <section ref={manualDialogRef} className="manual-import-modal" role="dialog" aria-modal="true" aria-labelledby="manual-import-title" tabIndex={-1}>
             <header className="manual-import-head">
               <div>
                 <span className="manual-import-eyebrow">Manual ingest</span>

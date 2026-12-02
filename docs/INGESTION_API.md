@@ -14,7 +14,7 @@
 | 接收消息 | `POST /api/v1/ingestion/messages` |
 | 查询接收结果 | `GET /api/v1/ingestion/messages/{id}` |
 | 健康检查 | `GET /api/health` |
-| 本机交互式 API 文档 | `/api/docs` |
+| OpenAPI 文档 | `/api/openapi.json`（默认关闭；需 `MEDIA_ENABLE_API_DOCS=1` 且携带管理令牌） |
 
 使用项目默认的 FastAPI 服务：
 
@@ -22,7 +22,7 @@
 ./scripts/start.sh
 ```
 
-更新后端代码后需重启服务；不要使用 `--legacy`，旧服务不支持设置页保存 Key 的读取逻辑。
+更新后端代码后需重启服务；`--legacy` 已废弃，现在只是同一个受保护 FastAPI 服务的兼容入口。
 
 ### 跨设备调用
 
@@ -39,7 +39,7 @@
 - `POST /api/v1/ingestion/messages`
 - `GET /api/v1/ingestion/messages/{id}`
 
-**不要公开 `/api/v1/settings/ingestion` 或其他管理 API。** 当前设置接口只检查客户端地址，反向代理可能使外部请求看起来来自本机，这不是完整的管理员鉴权。反向代理应明确拒绝这些路径，并配置 HTTPS、请求体大小限制和限流。当前应用也没有全站登录保护。
+**不要公开 `/api/v1/settings/ingestion` 或其他管理 API。** 管理接口现在需要 `X-Admin-Token` 请求头（令牌来自服务器 `data/admin-token` 或 `MEDIA_ADMIN_TOKEN`），并同时校验客户端地址与请求来源；反向代理仍应明确拒绝这些路径，并配置 HTTPS、请求体大小限制和限流。完整权限矩阵见 [`API_SECURITY.md`](API_SECURITY.md)。
 
 ## 2. API Key 许可
 
@@ -134,7 +134,22 @@ Content-Type: application/json
 
 文本选取顺序为：非空的 `message` 字符串 → `message.text` → `message.caption` → 顶层 `text` → 顶层 `caption`。只处理首个可用文本，不会拼接正文与 caption；如两者都有重要内容，请发送方合为一个 `message.text`。
 
-当前代码使用 `len(text) <= 512 * 1024`，实际是字符数限制，不是 UTF-8 字节数；错误提示写作 512 KB。原始 JSON 的总体大小没有等效应用层限制，部署时应由反向代理限制请求体。发送方建议单条正文不超过 32 KiB，避免附带无关的大体积 raw JSON。
+文本长度使用 `len(text) <= 512 * 1024`，实际是字符数限制，不是 UTF-8 字节数；错误提示写作 512 KB。
+
+整个请求 JSON 另有硬上限，超限时返回 `413`：
+
+| 限制 | 默认值 | 配置 |
+| --- | --- | --- |
+| 整个请求 JSON（解码后重新序列化的字节数） | 256 KB | `MEDIA_MAX_WEBHOOK_BYTES` |
+| JSON 嵌套深度 | 8 层 | 固定 |
+| JSON 节点总数 | 4000 | 固定 |
+| 单个数组长度 | 500 | 固定 |
+| 单个字段名长度 | 200 字符 | 固定 |
+| 单个数字字面量长度 | 4300 位（超出直接 `400`，不进入 JSON 解析） | 固定 |
+
+未知顶层字段仍然允许（便于发送方先行扩展），但它们同样计入深度/节点/字节预算。字节数是按解码后的 JSON 重新序列化计算的，`\uXXXX` 转义因此不会让载荷"变小"；反向代理的请求体限制是另一道独立的边界（默认 8 MB）。发送方建议单条正文不超过 32 KiB，避免附带无关的大体积 raw JSON。
+
+`service`、`status`、`links[].provider` 会被截断到 40 字符并遮盖疑似链接或凭据的内容，避免发送方把分享链接塞进这些字段。
 
 ### 原始链接的保留
 
@@ -187,45 +202,26 @@ GET /api/v1/ingestion/messages/{id}
 Authorization: Bearer YOUR_INGESTION_API_KEY
 ```
 
-成功返回 `200 OK`。结构示例（ID、时间及数据均为示例）：
+成功返回 `200 OK`。这条接口只返回**处理状态**，不返回原文、原始 JSON、频道身份、错误文本或分享链接：
 
 ```json
 {
   "id": "ing_0123456789abcdef0123456789abcdef",
   "event_id": "telegram:-1001234567890:456",
   "service": "telegram",
-  "channel_id": "-1001234567890",
-  "channel_name": "示例影视频道",
-  "message_id": "456",
-  "published_at": "2026-09-30T10:14:02Z",
-  "raw_text": "沙丘2 (2024) https://115.com/s/example?password=abcd",
-  "raw_json": {
-    "event_id": "telegram:-1001234567890:456",
-    "source": { "service": "telegram" },
-    "message": { "text": "沙丘2 (2024) https://115.com/s/example?password=abcd" }
-  },
   "status": "imported",
-  "error": null,
   "received_at": "2026-09-30T10:14:03+00:00",
   "processed_at": "2026-09-30T10:14:04+00:00",
   "media_ids": [123],
   "links": [
-    {
-      "id": 1,
-      "ingestion_id": "ing_0123456789abcdef0123456789abcdef",
-      "source_key": "115:https://115.com/s/example?password=abcd",
-      "provider": "115",
-      "source_type": "115",
-      "url": "https://115.com/s/example?password=abcd",
-      "status": "inserted",
-      "media_id": 123,
-      "error": null
-    }
+    { "provider": "115", "source_type": "115", "status": "inserted", "media_id": 123 }
   ]
 }
 ```
 
-`raw_json` 是发送的整个请求对象，不仅是 `message.raw`。`media_ids` 是 PanBox 本地作品 ID，不是 TMDB ID；链接和原文可能包含访问码，应当作敏感数据处理。
+`media_ids` 是 PanBox 本地作品 ID，不是 TMDB ID。字段是白名单：后续新增的数据库列不会自动出现在这里。
+
+需要排查具体消息（原文、原始 JSON、频道、逐条来源的错误与链接）时，使用管理端接口 `GET /api/ingestion/records/{id}`，它需要 `X-Admin-Token`。接入 Key 通常交给外部转发程序，因此不能读取这些内容。
 
 ### 事件状态
 
@@ -248,16 +244,17 @@ Authorization: Bearer YOUR_INGESTION_API_KEY
 
 ## 6. 错误响应
 
-当前 FastAPI 接口使用两种错误结构，调用方应同时兼容 `detail` 和 `error`。
+所有错误都是 JSON，并且一定带 `error` 字段（校验失败时附 `fields`）。
 
 | HTTP | 场景 | 响应示例 |
 | --- | --- | --- |
-| 400 | 缺少 event_id、消息文本为空或超长 | `{"error":"event_id 必须是 1 至 200 个字符。"}` |
-| 401 | 缺失或错误的 Bearer Key | `{"detail":"需要有效的接入凭据。"}` |
-| 404 | 查询的接收记录不存在 | `{"detail":"接收记录不存在。"}` |
-| 422 | JSON 格式错误或请求体不是要求的对象 | `{"detail":[...]}` |
-| 503 | 没有有效的接入 Key 配置 | `{"detail":"接收接口尚未配置 INGESTION_API_KEY。"}` |
-| 500 | 未处理的服务端异常 | 不保证为 JSON |
+| 400 | 消息文本为空；JSON 内含超长数字字面量 | `{"error":"消息必须包含 message.text 或 message.caption。"}` |
+| 401 | 缺失或错误的 Bearer Key | `{"error":"需要有效的接入凭据。"}` |
+| 404 | 查询的接收记录不存在 | `{"error":"接收记录不存在。"}` |
+| 413 | 整个请求 JSON 超过 `MEDIA_MAX_WEBHOOK_BYTES` | `{"error":"请求体不能超过 256 KB。"}` |
+| 422 | JSON 格式错误、缺少 `event_id`、消息文本超长、嵌套过深/节点过多/数组过大 | `{"error":"请求参数无效。","fields":[{"field":"body.event_id","message":"Field required"}]}` |
+| 503 | 没有有效的接入 Key 配置 | `{"error":"接收接口尚未配置 INGESTION_API_KEY。"}` |
+| 500 | 未处理的服务端异常 | `{"error":"服务器处理请求时发生错误。"}` |
 
 反向代理还可能返回 `413`（请求过大）或 `429`（限流）。
 

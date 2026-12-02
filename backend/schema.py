@@ -107,6 +107,9 @@ CREATE TABLE IF NOT EXISTS ingestion_events (
     UNIQUE(service, event_id)
 );
 CREATE INDEX IF NOT EXISTS idx_ingestion_status ON ingestion_events(status, received_at);
+-- 仪表盘的最近入库、每日趋势和频道贡献按 received_at 取数；没有这个索引时每次都要
+-- 全表扫描加临时排序，事件表长到几十 MB 后这段开销和来源汇总叠加在一起。
+CREATE INDEX IF NOT EXISTS idx_ingestion_received ON ingestion_events(received_at DESC);
 
 CREATE TABLE IF NOT EXISTS ingestion_links (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -160,6 +163,9 @@ CREATE TABLE IF NOT EXISTS source_records (
 CREATE INDEX IF NOT EXISTS idx_sources_media ON source_records(media_id);
 CREATE INDEX IF NOT EXISTS idx_sources_type ON source_records(source_type);
 CREATE INDEX IF NOT EXISTS idx_sources_episode ON source_records(media_id, season, episode);
+-- 仪表盘和 /api/stats 只对来源做计数和体积汇总：覆盖索引让这些聚合不再为了 SUM(file_size)
+-- 穿过每行约 30KB 的 raw_text（存量库里 source_records 有 1.5GB，全表扫描要读 39 万页）。
+CREATE INDEX IF NOT EXISTS idx_sources_stats ON source_records(source_type, provider, created_at, file_size);
 
 CREATE TABLE IF NOT EXISTS tmdb_candidates (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -981,10 +987,207 @@ def _ensure_search_index(connection):
     """)
 
 
+SOURCE_RECORD_COLUMNS = (
+    "id", "media_id", "import_id", "source_type", "provider", "source_key",
+    "raw_label", "raw_text", "url", "filename", "file_size", "ed2k_hash",
+    "season", "season_end", "episode", "parsed_year", "quality", "codec",
+    "hdr", "audio", "release_group", "metadata_json", "resource_class",
+    "tags_json", "notes", "availability_status", "last_checked_at",
+    "last_check_error", "search_text", "created_at",
+)
+
+
+def _rebuild_source_records(connection: sqlite3.Connection) -> None:
+    """Rebuild the legacy constrained source table without losing new fields.
+
+    Older installations used a CHECK constraint which did not include the
+    123/Guangya providers.  SQLite cannot alter that constraint in place, so
+    the table has to be rebuilt.  Keep this migration deliberately explicit:
+    ``SELECT *`` is unsafe here because the schema has grown several times and
+    an old database may have columns in a different order.
+    """
+    marker = "source_records_rebuild_v2"
+    if connection.execute("SELECT 1 FROM schema_migrations WHERE name=?", (marker,)).fetchone():
+        return
+    table_sql_row = connection.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='source_records'"
+    ).fetchone()
+    table_sql = (table_sql_row[0] if table_sql_row else "") or ""
+    if "source_type IN ('115', 'ed2k')" not in table_sql:
+        # The marker is useful evidence even on a newly-created database and
+        # prevents future versions from repeatedly inspecting the old DDL.
+        connection.execute("INSERT INTO schema_migrations(name) VALUES (?)", (marker,))
+        return
+
+    target_columns = ", ".join(SOURCE_RECORD_COLUMNS)
+    connection.execute("SAVEPOINT source_records_rebuild_v2")
+    try:
+        connection.execute("DROP TABLE IF EXISTS source_records_v2")
+        connection.executescript("""
+            CREATE TABLE source_records_v2 (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                media_id INTEGER NOT NULL REFERENCES media_items(id) ON DELETE CASCADE,
+                import_id INTEGER REFERENCES imports(id) ON DELETE SET NULL,
+                source_type TEXT NOT NULL,
+                provider TEXT NOT NULL DEFAULT '115',
+                source_key TEXT NOT NULL UNIQUE,
+                raw_label TEXT NOT NULL,
+                raw_text TEXT NOT NULL,
+                url TEXT NOT NULL,
+                filename TEXT,
+                file_size INTEGER,
+                ed2k_hash TEXT,
+                season INTEGER,
+                season_end INTEGER,
+                episode INTEGER,
+                parsed_year INTEGER,
+                quality TEXT,
+                codec TEXT,
+                hdr TEXT,
+                audio TEXT,
+                release_group TEXT,
+                metadata_json TEXT,
+                resource_class TEXT NOT NULL DEFAULT 'media',
+                tags_json TEXT NOT NULL DEFAULT '[]',
+                notes TEXT NOT NULL DEFAULT '',
+                availability_status TEXT NOT NULL DEFAULT 'unknown',
+                last_checked_at TEXT,
+                last_check_error TEXT,
+                search_text TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL
+            );
+        """)
+        connection.execute(
+            f"INSERT INTO source_records_v2 ({target_columns}) "
+            f"SELECT {target_columns} FROM source_records"
+        )
+        connection.execute("DROP TABLE source_records")
+        connection.execute("ALTER TABLE source_records_v2 RENAME TO source_records")
+        connection.execute("RELEASE SAVEPOINT source_records_rebuild_v2")
+    except Exception:
+        connection.execute("ROLLBACK TO SAVEPOINT source_records_rebuild_v2")
+        connection.execute("RELEASE SAVEPOINT source_records_rebuild_v2")
+        raise
+
+    # Rebuilding a table removes its indexes and all source-record triggers.
+    # _ensure_search_index recreates the FTS mapping triggers below; these
+    # indexes are recreated here before any post-migration backfill runs.
+    connection.executescript("""
+        CREATE INDEX IF NOT EXISTS idx_sources_media ON source_records(media_id);
+        CREATE INDEX IF NOT EXISTS idx_sources_type ON source_records(source_type);
+        CREATE INDEX IF NOT EXISTS idx_sources_provider ON source_records(provider);
+        CREATE INDEX IF NOT EXISTS idx_sources_episode ON source_records(media_id, season, episode);
+        CREATE INDEX IF NOT EXISTS idx_sources_resource_class ON source_records(resource_class);
+        CREATE INDEX IF NOT EXISTS idx_sources_availability ON source_records(availability_status);
+        CREATE INDEX IF NOT EXISTS idx_sources_stats ON source_records(source_type, provider, created_at, file_size);
+    """)
+    connection.execute("INSERT INTO schema_migrations(name) VALUES (?)", (marker,))
+
+
+def validate_database_integrity(db_path: str | os.PathLike[str] | None = None) -> dict[str, object]:
+    """Return a machine-readable integrity report for startup/CI verification."""
+    path = resolve_db_path(db_path)
+    with connect(path) as connection:
+        integrity = [row[0] for row in connection.execute("PRAGMA integrity_check").fetchall()]
+        foreign_keys = [tuple(row) for row in connection.execute("PRAGMA foreign_key_check").fetchall()]
+        tables = {row[0] for row in connection.execute(
+            "SELECT name FROM sqlite_master WHERE type IN ('table','view')"
+        )}
+        indexes = {row[0] for row in connection.execute(
+            "SELECT name FROM sqlite_master WHERE type='index'"
+        )}
+        triggers = {row[0] for row in connection.execute(
+            "SELECT name FROM sqlite_master WHERE type='trigger'"
+        )}
+        columns = {row[1] for row in connection.execute("PRAGMA table_info(source_records)")}
+        migrations = [row[0] for row in connection.execute(
+            "SELECT name FROM schema_migrations ORDER BY name"
+        )]
+        required_tables = {
+            "schema_migrations", "media_items", "source_records", "ingestion_events",
+            "ingestion_links", "search_texts", "source_text_map", "event_text_map",
+            "search_text_fts",
+        }
+        required_indexes = {
+            "idx_sources_media", "idx_sources_stats", "idx_ingestion_received",
+            "idx_ingestion_links_validation",
+        }
+        required_triggers = {
+            "source_text_map_ai", "source_text_map_au", "source_text_map_ad",
+            "event_text_map_ai", "event_text_map_au", "event_text_map_ad",
+        }
+        missing = {
+            "tables": sorted(required_tables - tables),
+            "indexes": sorted(required_indexes - indexes),
+            "triggers": sorted(required_triggers - triggers),
+            "source_columns": sorted(set(SOURCE_RECORD_COLUMNS) - columns),
+        }
+        journal_mode = str(connection.execute("PRAGMA journal_mode").fetchone()[0]).lower()
+        foreign_keys_enabled = int(connection.execute("PRAGMA foreign_keys").fetchone()[0]) == 1
+    ok = integrity == ["ok"] and not foreign_keys and not any(missing.values())
+    return {
+        "ok": ok,
+        "database": str(path),
+        "integrity_check": integrity,
+        "foreign_key_check": foreign_keys,
+        "migrations": migrations,
+        "missing": missing,
+        "journal_mode": journal_mode,
+        "foreign_keys": foreign_keys_enabled,
+    }
+
+
+def _add_legacy_columns_before_schema(connection: sqlite3.Connection) -> None:
+    """Make old hand-created databases safe for SCHEMA's indexes/migrations.
+
+    SQLite evaluates CREATE INDEX immediately.  Therefore compatibility columns
+    used by the canonical schema must exist *before* ``executescript(SCHEMA)``;
+    adding them afterwards is too late for an old table that predates a column.
+    """
+    definitions = {
+        "media_items": {
+            "resource_kind": "TEXT NOT NULL DEFAULT 'media'", "resource_metadata_json": "TEXT NOT NULL DEFAULT '{}'",
+            "tmdb_id": "INTEGER", "tmdb_media_type": "TEXT", "tmdb_status": "TEXT NOT NULL DEFAULT 'pending'",
+            "is_bundle": "INTEGER NOT NULL DEFAULT 0", "is_metadata": "INTEGER NOT NULL DEFAULT 0",
+            "metadata_reason": "TEXT", "tmdb_title": "TEXT", "original_title": "TEXT", "overview": "TEXT",
+            "poster_path": "TEXT", "backdrop_path": "TEXT", "release_date": "TEXT", "vote_average": "REAL",
+            "genres_json": "TEXT", "origin_country_json": "TEXT", "match_confidence": "REAL", "match_method": "TEXT",
+            "last_tmdb_error": "TEXT", "series_id": "INTEGER", "seasons_json": "TEXT",
+        },
+        "source_records": {
+            "import_id": "INTEGER", "provider": "TEXT NOT NULL DEFAULT '115'", "season_end": "INTEGER",
+            "resource_class": "TEXT NOT NULL DEFAULT 'media'", "tags_json": "TEXT NOT NULL DEFAULT '[]'",
+            "notes": "TEXT NOT NULL DEFAULT ''", "availability_status": "TEXT NOT NULL DEFAULT 'unknown'",
+            "last_checked_at": "TEXT", "last_check_error": "TEXT", "search_text": "TEXT NOT NULL DEFAULT ''",
+        },
+        "ingestion_events": {
+            "status": "TEXT NOT NULL DEFAULT 'queued'", "received_at": "TEXT NOT NULL DEFAULT ''",
+            "channel_username": "TEXT", "message_url": "TEXT", "channel_avatar_url": "TEXT",
+            "media_ids_json": "TEXT NOT NULL DEFAULT '[]'", "processed_at": "TEXT", "error": "TEXT",
+        },
+        "ingestion_links": {
+            "status": "TEXT NOT NULL DEFAULT 'extracted'", "media_id": "INTEGER", "error": "TEXT",
+            "validation_attempts": "INTEGER NOT NULL DEFAULT 0", "next_retry_at": "TEXT", "validation_error": "TEXT",
+        },
+    }
+    for table, fields in definitions.items():
+        exists = connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)
+        ).fetchone()
+        if not exists:
+            continue
+        columns = {row[1] for row in connection.execute(f"PRAGMA table_info({table})")}
+        for name, definition in fields.items():
+            if name not in columns:
+                connection.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
+
+
 def init_db(db_path: str | os.PathLike[str] | None = None) -> Path:
     path = resolve_db_path(db_path)
     with connect(path) as connection:
         connection.execute("PRAGMA journal_mode = WAL")
+        source_columns_before = {row["name"] for row in connection.execute("PRAGMA table_info(source_records)")}
+        _add_legacy_columns_before_schema(connection)
         connection.executescript(SCHEMA)
         columns = {row["name"] for row in connection.execute("PRAGMA table_info(source_records)")}
         if "provider" not in columns:
@@ -998,9 +1201,13 @@ def init_db(db_path: str | os.PathLike[str] | None = None) -> Path:
             ("availability_status", "TEXT NOT NULL DEFAULT 'unknown'"),
             ("last_checked_at", "TEXT"),
             ("last_check_error", "TEXT"),
+            ("search_text", "TEXT NOT NULL DEFAULT ''"),
         ):
             if name not in columns:
                 connection.execute(f"ALTER TABLE source_records ADD COLUMN {name} {definition}")
+        # The compatibility additions above may have changed the set captured
+        # before the loop; refresh it before deciding whether to backfill.
+        columns = {row["name"] for row in connection.execute("PRAGMA table_info(source_records)")}
         media_columns = {row["name"] for row in connection.execute("PRAGMA table_info(media_items)")}
         if "resource_kind" not in media_columns:
             connection.execute("ALTER TABLE media_items ADD COLUMN resource_kind TEXT NOT NULL DEFAULT 'media'")
@@ -1021,7 +1228,7 @@ def init_db(db_path: str | os.PathLike[str] | None = None) -> Path:
         connection.execute("CREATE INDEX IF NOT EXISTS idx_media_metadata ON media_items(is_metadata) WHERE is_metadata = 1")
         _migrate_resource_headings(connection)
         # Backfill only when introducing the source management fields. Never overwrite user edits.
-        if "resource_class" not in columns:
+        if "resource_class" not in source_columns_before:
             from .resource_metadata import infer_class, snapshot_state, source_resource_kind
             for row in connection.execute("SELECT s.id,s.raw_label,s.metadata_json,m.resource_kind,m.media_type FROM source_records s JOIN media_items m ON m.id=s.media_id").fetchall():
                 state, checked_at = snapshot_state(row["metadata_json"])
@@ -1062,51 +1269,16 @@ def init_db(db_path: str | os.PathLike[str] | None = None) -> Path:
             if name not in link_columns:
                 connection.execute(f"ALTER TABLE ingestion_links ADD COLUMN {name} {definition}")
         connection.execute("CREATE INDEX IF NOT EXISTS idx_ingestion_links_validation ON ingestion_links(status, next_retry_at)")
-        table_sql = connection.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='source_records'").fetchone()[0] or ""
-        if "source_type IN ('115', 'ed2k')" in table_sql:
-            connection.execute("PRAGMA foreign_keys = OFF")
-            connection.executescript("""
-                CREATE TABLE source_records_v2 (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    media_id INTEGER NOT NULL REFERENCES media_items(id) ON DELETE CASCADE,
-                    import_id INTEGER REFERENCES imports(id) ON DELETE SET NULL,
-                    source_type TEXT NOT NULL,
-                    provider TEXT NOT NULL DEFAULT '115',
-                    source_key TEXT NOT NULL UNIQUE,
-                    raw_label TEXT NOT NULL,
-                    raw_text TEXT NOT NULL,
-                    url TEXT NOT NULL,
-                    filename TEXT,
-                    file_size INTEGER,
-                    ed2k_hash TEXT,
-                    season INTEGER,
-                    season_end INTEGER,
-                    episode INTEGER,
-                    parsed_year INTEGER,
-                    quality TEXT,
-                    codec TEXT,
-                    hdr TEXT,
-                    audio TEXT,
-                    release_group TEXT,
-                    metadata_json TEXT,
-                    created_at TEXT NOT NULL
-                );
-                INSERT INTO source_records_v2 SELECT id, media_id, import_id, source_type, provider,
-                    source_key, raw_label, raw_text, url, filename, file_size, ed2k_hash, season, season_end,
-                    episode, parsed_year, quality, codec, hdr, audio, release_group, metadata_json, created_at
-                    FROM source_records;
-                DROP TABLE source_records;
-                ALTER TABLE source_records_v2 RENAME TO source_records;
-                CREATE INDEX IF NOT EXISTS idx_sources_media ON source_records(media_id);
-                CREATE INDEX IF NOT EXISTS idx_sources_type ON source_records(source_type);
-                CREATE INDEX IF NOT EXISTS idx_sources_provider ON source_records(provider);
-                CREATE INDEX IF NOT EXISTS idx_sources_episode ON source_records(media_id, season, episode);
-            """)
-            connection.execute("PRAGMA foreign_keys = ON")
+        # Legacy provider constraints require a table rebuild.  This must run
+        # after every compatibility column has been added so the explicit copy
+        # preserves the complete current source schema.
+        _rebuild_source_records(connection)
         # 资源库默认按「最近检查/入库时间」倒序；表达式索引避免每次列表都全表排序。
         source_columns = {row["name"] for row in connection.execute("PRAGMA table_info(source_records)")}
         if "last_checked_at" in source_columns:
             connection.execute("CREATE INDEX IF NOT EXISTS idx_sources_updated ON source_records(COALESCE(last_checked_at, created_at) DESC, id DESC)")
+        # 上面对旧表的重建会连带丢掉索引，重建路径之后再补一次统计用覆盖索引。
+        connection.execute("CREATE INDEX IF NOT EXISTS idx_sources_stats ON source_records(source_type, provider, created_at, file_size)")
         _ensure_search_index(connection)
         # Older rows may only have the original S1-S3 heading in metadata.
         # Backfill the first-class range column so the database and UI agree.

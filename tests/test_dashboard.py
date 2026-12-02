@@ -120,5 +120,55 @@ class DashboardOverviewTests(unittest.TestCase):
         self.assertEqual(get_dashboard_overview(self.db, days=365)["days"], 90)
 
 
+class DashboardIndexTests(unittest.TestCase):
+    """仪表盘和 /api/stats 的来源汇总必须走覆盖索引。
+
+    source_records 每行带着完整的消息原文（存量库约 30KB/行），一旦退回全表扫描，
+    单次仪表盘请求就要从库文件读 1GB 以上，NAS 上直接是 5 秒以上。
+    """
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.db = Path(self.temp.name) / "dashboard-index.db"
+        init_db(self.db)
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def _plan(self, sql: str) -> str:
+        with connect(self.db) as db:
+            return " | ".join(row["detail"] for row in db.execute("EXPLAIN QUERY PLAN " + sql))
+
+    def test_source_aggregates_use_the_covering_index(self):
+        plan = self._plan(
+            "SELECT COUNT(*) AS total, COALESCE(SUM(file_size), 0) AS bytes,"
+            " COALESCE(SUM(date(created_at, 'localtime') = '2026-11-03'), 0) AS added_today"
+            " FROM source_records"
+        )
+        self.assertIn("COVERING INDEX idx_sources_stats", plan)
+
+    def test_stats_and_provider_breakdown_reuse_the_same_index(self):
+        self.assertIn("COVERING INDEX idx_sources_stats", self._plan(
+            "SELECT COUNT(*), SUM(source_type = '115'), SUM(file_size) FROM source_records"
+        ))
+        self.assertIn("COVERING INDEX idx_sources_stats", self._plan(
+            "SELECT CASE WHEN source_type = 'ed2k' THEN 'ed2k' ELSE provider END AS provider_id,"
+            " COUNT(*) AS total FROM source_records GROUP BY provider_id ORDER BY total DESC"
+        ))
+
+    def test_recent_events_read_the_received_at_index(self):
+        plan = self._plan("SELECT id FROM ingestion_events ORDER BY received_at DESC LIMIT 8")
+        self.assertIn("idx_ingestion_received", plan)
+        self.assertNotIn("TEMP B-TREE", plan)
+
+    def test_indexes_survive_repeated_init(self):
+        init_db(self.db)
+        with connect(self.db) as db:
+            names = {row["name"] for row in db.execute(
+                "SELECT name FROM sqlite_master WHERE type='index' AND name IN ('idx_sources_stats', 'idx_ingestion_received')"
+            )}
+        self.assertEqual(names, {"idx_sources_stats", "idx_ingestion_received"})
+
+
 if __name__ == "__main__":
     unittest.main()

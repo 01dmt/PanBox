@@ -16,9 +16,8 @@ from backend.retitle import (
     repair_episode_base_years,
 )
 from backend.series import describe_series_refresh, refresh_series_collections
-from backend.schema import ROOT_DIR, init_db, resolve_db_path
+from backend.schema import ROOT_DIR, init_db, resolve_db_path, validate_database_integrity
 from backend.server import serve
-from backend.fastapi_app import create_app
 from backend.tg_import import describe_result, import_export
 from backend.tmdb import TmdbClient, bulk_match
 from backend.type_audit import (
@@ -54,6 +53,7 @@ def parser() -> argparse.ArgumentParser:
     commands = root.add_subparsers(dest="command", required=True)
 
     commands.add_parser("init", help="初始化数据库")
+    commands.add_parser("check-db", help="检查 SQLite 完整性、迁移、索引和 FTS 状态")
 
     import_command = commands.add_parser("import", help="导入一个或多个文本清单")
     import_command.add_argument("paths", nargs="+", help="文本文件路径")
@@ -158,7 +158,9 @@ def parser() -> argparse.ArgumentParser:
     serve_command.add_argument("--host", default=os.getenv("MEDIA_HOST", "127.0.0.1"))
     serve_command.add_argument("--port", type=int, default=int(os.getenv("MEDIA_PORT", "8088")))
     serve_command.add_argument("--static-dir", help="前端构建目录")
-    serve_command.add_argument("--legacy", action="store_true", help="使用旧版标准库 HTTP 服务")
+    serve_command.add_argument(
+        "--legacy", action="store_true", help="已废弃：仅保留兼容，现已启动同一个受保护的 FastAPI 服务"
+    )
     return root
 
 
@@ -170,6 +172,13 @@ def main() -> None:
     if args.command == "init":
         print(init_db(db_path))
         return
+
+    if args.command == "check-db":
+        init_db(db_path)
+        report = validate_database_integrity(db_path)
+        import json
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        raise SystemExit(0 if report["ok"] else 1)
 
     if args.command == "import":
         init_db(db_path)
@@ -310,10 +319,11 @@ def main() -> None:
 
     if args.command == "serve":
         if args.legacy:
-            serve(args.host, args.port, db_path, args.static_dir)
-            return
-        import uvicorn
-        uvicorn.run(create_app(db_path, args.static_dir), host=args.host, port=args.port, log_level="info")
+            print(
+                "提示：--legacy 已废弃。旧标准库服务已移除，现在启动的是同一个受保护的 FastAPI 服务。",
+                flush=True,
+            )
+        serve(args.host, args.port, db_path, args.static_dir)
 
 
 if __name__ == "__main__":

@@ -2,24 +2,31 @@ from __future__ import annotations
 
 import json
 import tempfile
-import threading
 import unittest
-from http.server import ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import Mock, patch
 from urllib.request import Request, urlopen
 
+from backend.admin_access import parse_admin_networks
+from backend.api_auth import AdminAuth
+from backend.fastapi_app import create_app
 from backend.repository import (
     get_media, get_stats, import_content, link_tmdb, list_media, remove_cancelled_source,
     save_candidates, save_imdb_lookup,
 )
 from backend.schema import connect
-from backend.server import MediaRequestHandler
 from backend.share115 import (
     CANCELLED_ERRNO, INVALID_LINK_ERRNO, Share115Client, Share115Error, cleanup_cancelled_shares,
     enrich_media_share_sources, is_cancelled_snapshot,
 )
 from backend.tmdb import TmdbClient, bulk_match, search_media
+
+try:
+    from live_server import live_server
+except ImportError:  # pragma: no cover
+    from tests.live_server import live_server
+
+ADMIN_TOKEN = "cancelled-admin-token-0123456789"
 
 
 class CancelledShareTests(unittest.TestCase):
@@ -170,17 +177,23 @@ class CancelledShareTests(unittest.TestCase):
 
     def test_api_returns_removed_state_with_null_item(self):
         self.mark_cancelled()
-        handler = type("TestHandler", (MediaRequestHandler,), {"db_path": self.db, "log_message": lambda *args: None})
-        server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        try:
-            request = Request(f"http://127.0.0.1:{server.server_port}/api/media/{self.mid}/candidates", data=b"{}", headers={"Content-Type": "application/json"})
-            with urlopen(request, timeout=5) as response:
+        app = create_app(
+            self.db,
+            admin_auth=AdminAuth(
+                token=ADMIN_TOKEN,
+                token_source="env",
+                networks=parse_admin_networks("127.0.0.1/32"),
+            ),
+            start_worker=False,
+            ingestion_config_path=Path(self.directory.name) / "ingestion.json",
+        )
+        with live_server(app) as base:
+            request = Request(
+                f"{base}/api/media/{self.mid}/candidates",
+                data=b"{}",
+                headers={"Content-Type": "application/json", "X-Admin-Token": ADMIN_TOKEN},
+            )
+            with urlopen(request, timeout=10) as response:
                 result = json.load(response)
-            self.assertEqual(result["status"], "removed")
-            self.assertIsNone(result["item"])
-        finally:
-            server.shutdown()
-            server.server_close()
-            thread.join()
+        self.assertEqual(result["status"], "removed")
+        self.assertIsNone(result["item"])

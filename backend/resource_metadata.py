@@ -236,10 +236,39 @@ def masked_url(url):
         return ''
 
 
+SECRET_KEY = r'(?:password|passwd|pwd|receive_code|access_code|access_token|token|secret|passcode)'
+URL_SECRET_KEY = SECRET_KEY + r'|code'
+CN_SECRET_LABEL = r'(?:访问密码|访问码|提取码|提取碼|密码)'
+SEPARATOR = r'(?:\s*[:：=]\s*|\s+)'
+
+
 def redact(value):
+    """Mask access codes wherever they appear in free text.
+
+    Covers URL query parameters (``?password=…``), percent-encoded separators,
+    ``"key": "value"`` JSON fragments (senders often forward their own JSON),
+    and Chinese labels with an explicit separator. Labels without a separator
+    are left alone on purpose: ``生死密码2024`` is a title, not a secret.
+    """
     text = str(value or '')
-    text = re.sub(r'(?i)((?:password|pwd|receive_code|access_code|access_token|token|code)=)[^\s&#]+', r'\1****', text)
-    return re.sub(r'(?i)((?:访问密码|访问码|提取码|密码)\s*[:：=]?\s*)[a-z0-9]{2,32}', r'\1****', text)
+    # ?password=abcd / &pwd=abcd / #code=abcd
+    text = re.sub(r'(?i)([?&#](?:' + URL_SECRET_KEY + r')=)[^\s&?#]+', r'\1****', text)
+    # ?password%3Dabcd (percent-encoded separator)
+    text = re.sub(r'(?i)([?&#](?:' + URL_SECRET_KEY + r')%3D)[^\s&?#]+', r'\1****', text)
+    # password=abcd in prose; bare ``code`` is only trusted inside a URL query
+    text = re.sub(r'(?i)(?<![A-Za-z0-9_])((?:' + SECRET_KEY + r')=)[^\s&#]+', r'\1****', text)
+    # {"access_code": "abcd"} / {"pwd":"abcd"}
+    text = re.sub(
+        r'(?i)(["\'](?:' + URL_SECRET_KEY + r')["\']\s*:\s*["\'])([^"\']{1,64})(["\'])',
+        r'\1****\3',
+        text,
+    )
+    # 访问码：abcd / 提取码: ab-cd / 提取码 abcd — a separator is required.
+    return re.sub(
+        r'(' + CN_SECRET_LABEL + r')(' + SEPARATOR + r')([^\s，。；、,;:：]{2,32})',
+        r'\1\2****',
+        text,
+    )
 
 
 def snapshot_state(metadata):

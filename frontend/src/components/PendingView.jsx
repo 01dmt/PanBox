@@ -16,6 +16,7 @@ import {
 } from "lucide-react";
 import Inspector from "./Inspector";
 import { displayMediaType, formatDateTime, formatNumber, posterUrl } from "../lib/format";
+import { handleTabListKeyDown } from "../lib/a11y";
 
 const STATUS_TABS = [
   { id: "all", label: "全部" },
@@ -292,7 +293,7 @@ export default function PendingView({
         </div>
       </header>
 
-      <section className="pending-tabs" role="tablist" aria-label="按匹配状态筛选">
+      <section className="pending-tabs" role="tablist" aria-label="按匹配状态筛选" onKeyDown={handleTabListKeyDown}>
         {STATUS_TABS.map((tab) => {
           const selected = (filters.status || "all") === tab.id || (tab.id === "all" && filters.status === "pending");
           return (
@@ -300,7 +301,10 @@ export default function PendingView({
               key={tab.id}
               type="button"
               role="tab"
+              id={`pending-status-tab-${tab.id}`}
+              tabIndex={selected ? 0 : -1}
               aria-selected={selected}
+              aria-controls="pending-results-panel"
               className={selected ? "active" : ""}
               onClick={() => onChangeFilters({ status: tab.id, page: 1 })}
             >
@@ -312,7 +316,7 @@ export default function PendingView({
       </section>
 
       <div className="pending-workbench">
-        <section className="pending-queue" aria-label="待处理作品">
+        <section className="pending-queue" id="pending-results-panel" role="tabpanel" aria-labelledby={`pending-status-tab-${filters.status || "all"}`} aria-label="待处理作品">
           <div className="pending-toolbar">
             <div className="pending-search" role="search">
               <Search size={15} aria-hidden="true" />

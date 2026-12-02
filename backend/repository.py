@@ -3,16 +3,58 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+import copy
+import threading
 from dataclasses import replace
 from datetime import datetime, time, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable, Optional
 
 from .importers import ParsedSource, canonical_share_url, content_digest, detect_source_kind, iter_sources, normalize_title
-from .schema import connect, init_db
+from .schema import connect, init_db, resolve_db_path
 from .resource_metadata import av_code, classify_metadata_pack, clean_person_name, infer_class
 from .collection_markers import COLLECTION_RE
 from .telegram_avatar import cache_channel_avatar, cached_channel_avatar, normalize_channel_username
+
+
+_READ_CACHE_LOCK = threading.Lock()
+_READ_CACHE: dict[tuple[str, str, int], tuple[tuple[int, ...], dict[str, Any]]] = {}
+
+
+def _db_cache_token(path: Path) -> tuple[int, ...] | None:
+    """Cheap cross-process read-cache version based on SQLite/WAL changes."""
+    try:
+        stat = path.stat()
+        wal = path.with_name(path.name + "-wal")
+        wal_stat = wal.stat() if wal.exists() else None
+        return (
+            stat.st_mtime_ns, stat.st_size,
+            wal_stat.st_mtime_ns if wal_stat else 0,
+            wal_stat.st_size if wal_stat else 0,
+        )
+    except OSError:
+        return None
+
+
+def _cached_read(kind: str, path: Path, days: int = 0):
+    token = _db_cache_token(path)
+    if token is None:
+        return None
+    with _READ_CACHE_LOCK:
+        entry = _READ_CACHE.get((kind, str(path), days))
+        if entry and entry[0] == token:
+            return copy.deepcopy(entry[1])
+    return None
+
+
+def _store_read_cache(kind: str, path: Path, value: dict[str, Any], days: int = 0) -> None:
+    token = _db_cache_token(path)
+    if token is None:
+        return
+    with _READ_CACHE_LOCK:
+        if len(_READ_CACHE) >= 16:
+            _READ_CACHE.pop(next(iter(_READ_CACHE)))
+        _READ_CACHE[(kind, str(path), days)] = (token, copy.deepcopy(value))
 
 
 def utc_now() -> str:
@@ -641,34 +683,44 @@ def import_file(
 
 
 def get_stats(db_path: str | Path | None = None) -> dict[str, Any]:
+    path = resolve_db_path(db_path)
+    cached = _cached_read("stats", path)
+    if cached is not None:
+        return cached
     with connect(db_path) as connection:
         media = connection.execute(
             """
+            WITH source_facts AS (
+                SELECT media_id, COUNT(*) AS source_count,
+                       MAX(resource_class = 'music') AS has_music,
+                       MAX(resource_class = 'nsfw') AS has_nsfw
+                FROM source_records GROUP BY media_id
+            ), media_facts AS (
+                SELECT m.*, COALESCE(f.source_count, 0) AS source_count,
+                       COALESCE(f.has_music, 0) AS has_music,
+                       COALESCE(f.has_nsfw, 0) AS has_nsfw
+                FROM media_items m LEFT JOIN source_facts f ON f.media_id = m.id
+            )
             SELECT
                 COUNT(*) AS total,
                 SUM(tmdb_status = 'matched') AS matched,
                 SUM(tmdb_status != 'matched' AND resource_kind NOT IN ('person','series') AND is_bundle = 0
-                    AND NOT EXISTS (SELECT 1 FROM source_records sm WHERE sm.media_id = media_items.id AND sm.resource_class = 'music')
-                    AND NOT EXISTS (SELECT 1 FROM source_records sx WHERE sx.media_id = media_items.id AND sx.resource_class = 'nsfw')) AS pending,
+                    AND has_music = 0 AND has_nsfw = 0) AS pending,
                 SUM(tmdb_status = 'review' AND resource_kind NOT IN ('person','series')
-                    AND NOT EXISTS (SELECT 1 FROM source_records sm WHERE sm.media_id = media_items.id AND sm.resource_class = 'music')
-                    AND NOT EXISTS (SELECT 1 FROM source_records sx WHERE sx.media_id = media_items.id AND sx.resource_class = 'nsfw')) AS review,
+                    AND has_music = 0 AND has_nsfw = 0) AS review,
                 SUM(tmdb_status = 'not_found' AND resource_kind NOT IN ('person','series') AND is_bundle = 0
-                    AND NOT EXISTS (SELECT 1 FROM source_records sm WHERE sm.media_id = media_items.id AND sm.resource_class = 'music')
-                    AND NOT EXISTS (SELECT 1 FROM source_records sx WHERE sx.media_id = media_items.id AND sx.resource_class = 'nsfw')) AS not_found,
+                    AND has_music = 0 AND has_nsfw = 0) AS not_found,
                 SUM(tmdb_status = 'pending' AND resource_kind NOT IN ('person','series')
-                    AND NOT EXISTS (SELECT 1 FROM source_records sm WHERE sm.media_id = media_items.id AND sm.resource_class = 'music')
-                    AND NOT EXISTS (SELECT 1 FROM source_records sx WHERE sx.media_id = media_items.id AND sx.resource_class = 'nsfw')) AS unsearched,
+                    AND has_music = 0 AND has_nsfw = 0) AS unsearched,
                 SUM(tmdb_status = 'error' AND resource_kind NOT IN ('person','series')
-                    AND NOT EXISTS (SELECT 1 FROM source_records sm WHERE sm.media_id = media_items.id AND sm.resource_class = 'music')
-                    AND NOT EXISTS (SELECT 1 FROM source_records sx WHERE sx.media_id = media_items.id AND sx.resource_class = 'nsfw')) AS error,
+                    AND has_music = 0 AND has_nsfw = 0) AS error,
                 SUM(media_type = 'movie') AS movies,
                 SUM(media_type = 'tv') AS tv,
                 SUM(media_type = 'unknown') AS unknown,
-                SUM(EXISTS (SELECT 1 FROM source_records s WHERE s.media_id = media_items.id)) AS with_sources,
-                SUM(NOT EXISTS (SELECT 1 FROM source_records s WHERE s.media_id = media_items.id)) AS without_sources,
-                (SELECT COUNT(*) FROM media_items WHERE is_metadata = 1 AND resource_kind = 'media') AS metadata
-            FROM media_items
+                SUM(source_count > 0) AS with_sources,
+                SUM(source_count = 0) AS without_sources,
+                (SELECT COUNT(*) FROM media_facts WHERE is_metadata = 1 AND resource_kind = 'media') AS metadata
+            FROM media_facts
             WHERE is_metadata = 0 AND resource_kind NOT IN ('person','series')
             """
         ).fetchone()
@@ -702,7 +754,7 @@ def get_stats(db_path: str | Path | None = None) -> dict[str, Any]:
         ).fetchone()
         imports = connection.execute("SELECT COUNT(*) AS total FROM imports").fetchone()
 
-    return {
+    result = {
         "media": {key: int(media[key] or 0) for key in media.keys()},
         "sources": {
             "total": int(sources["total"] or 0),
@@ -716,6 +768,8 @@ def get_stats(db_path: str | Path | None = None) -> dict[str, Any]:
         "multi_source": int(duplicates["total"] or 0),
         "imports": int(imports["total"] or 0),
     }
+    _store_read_cache("stats", path, result)
+    return result
 
 
 def _dashboard_event_counts(row: sqlite3.Row | None) -> dict[str, Any]:
@@ -737,6 +791,17 @@ def _dashboard_avatar_url(username: str | None) -> str | None:
 
 
 def get_dashboard_overview(db_path: str | Path | None = None, days: int = 30) -> dict[str, Any]:
+    path = resolve_db_path(db_path)
+    days = min(max(int(days), 7), 90)
+    cached = _cached_read("dashboard", path, days)
+    if cached is not None:
+        return cached
+    result = _get_dashboard_overview_uncached(path, days)
+    _store_read_cache("dashboard", path, result, days)
+    return result
+
+
+def _get_dashboard_overview_uncached(db_path: str | Path | None = None, days: int = 30) -> dict[str, Any]:
     """Aggregate read-only dashboard data from local state.
 
     "Today" and the trend use the server's local calendar day so the numbers
@@ -750,6 +815,10 @@ def get_dashboard_overview(db_path: str | Path | None = None, days: int = 30) ->
     yesterday = today - timedelta(days=1)
     start_day = today - timedelta(days=days - 1)
     start_utc = datetime.combine(start_day, time.min).astimezone(timezone.utc).isoformat(timespec="seconds")
+    today_start_utc = datetime.combine(today, time.min).astimezone(timezone.utc).isoformat(timespec="seconds")
+    tomorrow_start_utc = datetime.combine(today + timedelta(days=1), time.min).astimezone(timezone.utc).isoformat(timespec="seconds")
+    yesterday_start_utc = datetime.combine(yesterday, time.min).astimezone(timezone.utc).isoformat(timespec="seconds")
+    yesterday_same_time_utc = datetime.combine(yesterday, local_now.timetz()).astimezone(timezone.utc).isoformat(timespec="seconds")
     same_time = local_now.strftime("%H:%M:%S")
 
     with connect(db_path) as connection:
@@ -763,9 +832,9 @@ def get_dashboard_overview(db_path: str | Path | None = None, days: int = 30) ->
                    COALESCE(SUM(status = 'pending_validation'), 0) AS pending_validation,
                    COALESCE(SUM(status = 'queued'), 0) AS queued
             FROM ingestion_events
-            WHERE date(received_at, 'localtime') = ?
+            WHERE received_at >= ? AND received_at < ?
             """,
-            (today.isoformat(),),
+            (today_start_utc, tomorrow_start_utc),
         ).fetchone())
         yesterday_counts = _dashboard_event_counts(connection.execute(
             """
@@ -777,10 +846,9 @@ def get_dashboard_overview(db_path: str | Path | None = None, days: int = 30) ->
                    COALESCE(SUM(status = 'pending_validation'), 0) AS pending_validation,
                    COALESCE(SUM(status = 'queued'), 0) AS queued
             FROM ingestion_events
-            WHERE date(received_at, 'localtime') = ?
-              AND datetime(received_at, 'localtime') <= ?
+            WHERE received_at >= ? AND received_at <= ?
             """,
-            (yesterday.isoformat(), f"{yesterday.isoformat()} {same_time}"),
+            (yesterday_start_utc, yesterday_same_time_utc),
         ).fetchone())
 
         trend_rows = connection.execute(
@@ -816,10 +884,10 @@ def get_dashboard_overview(db_path: str | Path | None = None, days: int = 30) ->
             """
             SELECT COUNT(*) AS total,
                    COALESCE(SUM(file_size), 0) AS bytes,
-                   COALESCE(SUM(date(created_at, 'localtime') = ?), 0) AS added_today
+                   COALESCE(SUM(created_at >= ? AND created_at < ?), 0) AS added_today
             FROM source_records
             """,
-            (today.isoformat(),),
+            (today_start_utc, tomorrow_start_utc),
         ).fetchone()
         providers = connection.execute(
             """

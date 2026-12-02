@@ -15,12 +15,12 @@ import {
 import { formatNumber } from "../lib/format";
 
 const NAV_ITEMS = [
+  { id: "dashboard", label: "仪表盘", icon: LayoutDashboard },
   { id: "movies", label: "电影", icon: Film },
   { id: "tv", label: "剧集", icon: Tv },
   { id: "resources", label: "资源库", icon: Layers3 },
   { id: "pending", label: "待匹配", icon: CircleAlert, badgeKey: "pending" },
   { id: "imports", label: "入库记录", icon: FileClock },
-  { id: "dashboard", label: "仪表盘", icon: LayoutDashboard },
   { id: "settings", label: "设置", icon: Settings },
 ];
 
@@ -40,7 +40,7 @@ export default function ShellHeader({
   return (
     <header className="shell-header" aria-label="全局导航">
       <div className="shell-header-inner">
-        <div className="shell-brand" onClick={() => onChange("movies")} role="button" tabIndex={0} onKeyDown={(e) => e.key === "Enter" && onChange("movies")}>
+        <button type="button" className="shell-brand" onClick={() => onChange("dashboard")} aria-label="返回仪表盘">
           <span className="shell-brand-mark">
             <Film size={22} strokeWidth={2.2} />
           </span>
@@ -48,7 +48,7 @@ export default function ShellHeader({
             <span className="shell-brand-name">PanBox</span>
             <span className="shell-brand-tagline">影视资料与分享社区</span>
           </div>
-        </div>
+        </button>
 
         <nav className="shell-nav" aria-label="主导航">
           {NAV_ITEMS.map((item) => {

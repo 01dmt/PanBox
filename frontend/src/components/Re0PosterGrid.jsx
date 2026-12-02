@@ -97,7 +97,7 @@ export default function Re0PosterGrid({
                 onClick={() => onSelect(item.id)}
                 role="button"
                 tabIndex={0}
-                onKeyDown={(e) => e.key === "Enter" && onSelect(item.id)}
+                onKeyDown={(e) => (e.key === "Enter" || e.key === " ") && (e.preventDefault(), onSelect(item.id))}
                 aria-pressed={isSelected}
               >
                 <div className="re0-card-surface">

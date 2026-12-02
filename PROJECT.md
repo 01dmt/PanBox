@@ -34,7 +34,7 @@ PanBox 是本地优先的影视资料库，用于接收外部频道转发的资�
 
 | 层 | 选型与约束 |
 | --- | --- |
-| 后端 | Python、FastAPI、Uvicorn；`backend/server.py` 保留标准库 HTTP 兼容实现 |
+| 后端 | Python、FastAPI、Uvicorn；`backend/server.py` 只是启动垫片，`--legacy` 也启动同一个受保护的 FastAPI 应用 |
 | 前端 | React 19、React Router 6（History 模式）、Vite 6、Lucide React；生产文件位于 `frontend/dist` |
 | 数据库 | SQLite，启用 WAL 和外键；默认路径 `data/media.db` |
 | 外部服务 | TMDB API、IMDb 公共检索、115 公开分享页、Telegram 公开频道预览页 |
@@ -54,11 +54,11 @@ PanBox 是本地优先的影视资料库，用于接收外部频道转发的资�
 
 正式环境运行在 Unraid NAS 的 Docker Compose 中：代码位于 `/mnt/user/appdata/panbox/app`，数据库与凭证位于 `/mnt/user/appdata/panbox/data`，容器名 `panbox`，对外端口 `8088`。`compose.yaml` 使用相对 `./data` 挂载，镜像只包含代码与前端构建产物，不包含数据库和 `.env`。根目录 `scripts/deploy-nas.sh` 负责同步代码、构建镜像并滚动重启；首次迁移、备份和回滚步骤见 [`docs/DEPLOY_NAS.md`](./docs/DEPLOY_NAS.md)。
 
-管理接口（接入 Key 设置）默认只允许回环地址，NAS 局域网访问需在 `.env` 中用 `MEDIA_ADMIN_NETWORKS` 追加管理网段；该变量只影响两个设置接口，不放宽入库 Webhook 和公共查询 API 的 Key 校验。
+所有管理接口（读写）使用独立的管理访问令牌 `X-Admin-Token`：令牌来自 `MEDIA_ADMIN_TOKEN` 或首次启动生成的 `data/admin-token`（权限 600），浏览器首次访问时粘贴，保存在 `localStorage`。管理接口还要求客户端地址在 `MEDIA_ADMIN_NETWORKS` 内（默认回环地址，NAS 局域网需显式追加网段），并拒绝跨站 `Origin`。该网段与令牌都不影响入库 Webhook 的 Bearer Key 和公共查询 API 的 `X-API-Key`。完整权限矩阵、CORS/CSRF 策略、输入限制与脱敏规则见 [`docs/API_SECURITY.md`](./docs/API_SECURITY.md)。
 
 后端依赖方向必须保持单向：HTTP/API 层 → 业务服务 → repository/schema；解析器、外部客户端和缓存模块不得反向依赖前端或 HTTP handler。数据库写入集中在 `repository.py`、`ingestion.py` 和对应业务模块，不在路由中拼接 SQL 业务逻辑。
 
-FastAPI 路由只在没有阻塞 I/O 时使用 `async def`；SQLite 查询、文件读取和外部 HTTP 调用使用同步 `def`（由 FastAPI 线程池执行），或显式 `run_in_threadpool`，避免慢查询阻塞事件循环。资源库的全局 summary 和筛选选项按数据库/WAL 版本缓存，写入后自动失效；新增列表筛选时优先复用 `COUNT_CTE` 等轻量查询，并用 `EXPLAIN QUERY PLAN` 验证索引，不把逐行相关子查询放进统计路径。资源库搜索不直接在 `source_records.raw_text` 上建 FTS：同一频道消息会被拆成大量来源行，原文重复可达 1GB 级；原文和事件正文按内容去重到 `search_texts`，再由 `source_text_map`/`event_text_map` 映射，长词使用 trigram FTS，短词（如两字中文）回退到去重后的 LIKE。元数据搜索值物化在 `source_records.search_text`，由 `metadata_json` 触发器维护。
+FastAPI 路由只在没有阻塞 I/O 时使用 `async def`；SQLite 查询、文件读取和外部 HTTP 调用使用同步 `def`（由 FastAPI 线程池执行），或显式 `run_in_threadpool`，避免慢查询阻塞事件循环。资源库的全局 summary 和筛选选项按数据库/WAL 版本缓存，写入后自动失效；新增列表筛选时优先复用 `COUNT_CTE` 等轻量查询，并用 `EXPLAIN QUERY PLAN` 验证索引，不把逐行相关子查询放进统计路径。资源库搜索不直接在 `source_records.raw_text` 上建 FTS：同一频道消息会被拆成大量来源行，原文重复可达 1GB 级；原文和事件正文按内容去重到 `search_texts`，再由 `source_text_map`/`event_text_map` 映射，长词使用 trigram FTS，短词（如两字中文）回退到去重后的 LIKE。元数据搜索值物化在 `source_records.search_text`，由 `metadata_json` 触发器维护。仪表盘和 `/api/stats` 的来源汇总（计数、体积、今日新增、类型占比）必须走覆盖索引 `idx_sources_stats`，最近入库、每日趋势和频道贡献走 `ingestion_events(received_at DESC)`：`source_records` 每行都带着完整原文（存量库约 30KB/行、表体 1.5GB），任何一次全表扫描在 NAS 上都是 5 秒级，并会因为仪表盘 30 秒自动刷新被反复触发。
 
 ## 3. 目录职责
 
@@ -70,7 +70,7 @@ FastAPI 路由只在没有阻塞 I/O 时使用 `async def`；SQLite 查询、文
 ├── backend/
 │   ├── fastapi_app.py           # 主 FastAPI 路由和静态文件服务
 │   ├── admin_access.py          # 设置接口管理网段白名单
-│   ├── server.py                # 旧版标准库 HTTP 兼容服务
+│   ├── server.py                # 启动垫片：uvicorn + FastAPI 应用入口
 │   ├── schema.py                # SQLite schema、迁移、连接
 │   ├── repository.py            # 作品、来源、入库记录和统计的持久化
 │   ├── ingestion.py             # Webhook 校验、幂等、后台处理、自动匹配
@@ -103,7 +103,7 @@ FastAPI 路由只在没有阻塞 I/O 时使用 `async def`；SQLite 查询、文
 
 根目录不要新增临时脚本、导出的数据库或凭证文件。一次性诊断脚本放在系统临时目录，长期可复用的工具放在 `scripts/` 并补测试或文档。
 
-前端一级页面使用 History 路由：`/movies`、`/tv`、`/resources`、`/pending`、`/imports`、`/dashboard`、`/settings`，以及保留的 `/library`、`/duplicates`；未知路径回退到 `/movies`。FastAPI 现有 SPA 回退负责深链接。
+前端一级页面使用 History 路由：`/dashboard`、`/movies`、`/tv`、`/resources`、`/pending`、`/imports`、`/settings`，以及保留的 `/library`、`/duplicates`；未知路径回退到 `/dashboard`。FastAPI 现有 SPA 回退负责深链接。
 
 页面级状态也写入 URL query，便于刷新、复制链接和浏览器前进/后退恢复现场：媒体视图使用 `q`、`status`、`type`、`category`、`source`、`availability`、`year`、`genre`、`country`、`quality`、`codec`、`hdr`、`sort`、`page`、`pageSize` 和 `media`（选中作品/详情）；资源库使用 `q`、`group`、`resource_class`、`provider`、`availability`、`tmdb_status`、`year`、`tag`、`quality`、`channel`、`updated`、`sort`、`page`、`pageSize`、`group_id`（人物/合集分组）和 `resource`（来源详情）；入库记录使用 `status`。默认值不写入 query，筛选/搜索/翻页用替换历史记录，打开详情或分组用新增历史记录，这样后退可以关闭详情而不会产生大量筛选历史。
 
@@ -279,9 +279,10 @@ FastAPI 路由只在没有阻塞 I/O 时使用 `async def`；SQLite 查询、文
 | POST | `/api/ingestion/records/{id}/retry` | 重试单条入库记录的未成功来源（已入库来源不重复探测） |
 | POST | `/api/ingestion/retry-failed` | 批量重试失败的入库记录 |
 | POST | `/api/v1/ingestion/messages` | 接收外部消息，需 Bearer Key |
-| GET | `/api/v1/ingestion/messages/{id}` | 查询单条接收记录，需 Bearer Key |
-| GET/POST | `/api/v1/settings/ingestion` | 读取或保存接入 Key；仅 `MEDIA_ADMIN_NETWORKS` 内的客户端可访问 |
-| GET | `/api/media/tmdb/{tmdb_id}/resources` | 只读资源查询，需 `X-API-Key` |
+| GET | `/api/v1/ingestion/messages/{id}` | 查询单条接收记录，需 Bearer Key；只返回状态白名单，原文/链接属于管理接口 |
+| GET/POST | `/api/v1/settings/ingestion` | 读取或保存接入 Key；需管理令牌 |
+| GET | `/api/media/tmdb/{tmdb_id}/resources` | 只读资源查询，需 `X-API-Key`；默认脱敏，`include_links=true` 才返回完整链接 |
+| GET | `/api/resources/{resource_id}/access` | 显式取出完整分享链接与提取码；需管理令牌并写审计日志 |
 
 `.env` 只保存本机凭证，不得提交或打印：
 
@@ -290,8 +291,11 @@ TMDB_API_TOKEN=
 TMDB_API_KEY=
 MEDIA_API_KEY=
 INGESTION_API_KEY=
+MEDIA_ADMIN_TOKEN=
 MEDIA_DB_PATH=
 ```
+
+`MEDIA_ADMIN_TOKEN` 留空时服务端自动生成 `data/admin-token`；`MEDIA_ALLOWED_ORIGINS`（默认空 = 仅同源）、`MEDIA_MAX_BODY_BYTES`、`MEDIA_MAX_WEBHOOK_BYTES`、`MEDIA_AVATAR_FETCH_PER_MINUTE`、`MEDIA_ENABLE_API_DOCS`（默认关闭）和 `MEDIA_TMDB_SEARCH_PER_MINUTE` 属于同一层配置。
 
 设置页保存的接入 Key 写入 `data/ingestion-config.json`。该文件和 `.env` 都视为敏感文件；日志、测试输出和 API 响应不得回显 Key、Bot Token、Cookie 或完整访问码。
 
@@ -321,7 +325,7 @@ git diff --check
 
 验收需覆盖受影响的真实路径：消息幂等、解析字段、入库记录频道/渠道/媒体、头像获取失败降级、TMDB 自动匹配、旧数据库迁移和前端移动端布局。涉及外部网络的测试必须使用临时数据库和可控 mock，不把线上凭证写进测试。
 
-当前提交基线已完成以下验证：后端 `unittest` 共 472 项通过，`compileall`、`git diff --check` 和前端 `npm run build` 均通过。验证不包含线上 Telegram、115 或 TMDB 凭证，也不代表外部服务持续可用。NAS 部署已通过镜像构建、`/api/health`、设置接口、SQLite `integrity_check`/`foreign_key_check`、迁移前后行数核验，并完成 3 条真实频道消息经 telegram-hub 推送到 NAS 的端到端验证。
+当前提交基线已完成以下验证：后端 `unittest` 共 574 项通过，`compileall`、`git diff --check` 和前端 `npm run build` 均通过。验证不包含线上 Telegram、115 或 TMDB 凭证，也不代表外部服务持续可用。NAS 部署已通过镜像构建、`/api/health`、设置接口、SQLite `integrity_check`/`foreign_key_check`、迁移前后行数核验，并完成 3 条真实频道消息经 telegram-hub 推送到 NAS 的端到端验证。
 
 ## 9. AI 开发纪律
 

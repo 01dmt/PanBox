@@ -52,9 +52,15 @@ python3 -m venv .venv
 ./scripts/start.sh
 ```
 
-浏览器打开 `http://127.0.0.1:8088`。
+浏览器打开 `http://127.0.0.1:8088`，首次进入需要粘贴**管理访问令牌**：
 
-局域网访问：把 `.env` 里的 `MEDIA_HOST` 改成 `0.0.0.0` 后重启服务，再用 `http://<本机局域网IP>:8088` 访问。接收接口 `/api/v1/ingestion/messages` 只校验 Bearer 接入 Key，不限制来源 IP；设置接口默认仍仅允许本机，需要通过 `MEDIA_ADMIN_NETWORKS` 显式放行管理网段。
+```bash
+cat data/admin-token        # 首次启动自动生成（权限 600）；也可用 MEDIA_ADMIN_TOKEN 指定
+```
+
+令牌只保存在本浏览器 `localStorage`，设置页「管理访问 → 更换管理令牌」可清除重填。所有管理接口（读写）都需要该令牌，响应还带 CSP/`nosniff`/`frame-ancestors` 等安全头，详见 [`docs/API_SECURITY.md`](docs/API_SECURITY.md)。
+
+局域网访问：把 `.env` 里的 `MEDIA_HOST` 改成 `0.0.0.0` 后重启服务，再用 `http://<本机局域网IP>:8088` 访问。接收接口 `/api/v1/ingestion/messages` 只校验 Bearer 接入 Key，不限制来源 IP；管理接口除了管理令牌，还需要客户端地址在 `MEDIA_ADMIN_NETWORKS` 内。
 
 NAS 正式部署（Unraid + Docker Compose）：
 
@@ -152,7 +158,9 @@ TMDB 条目必须提供发行年份（电影）或首播年份（剧集）。缺
 
 ## 公共资源查询 API
 
-通过 TMDB ID 查询本地已关联作品及其全部资源。接口会返回 115 分享链接/访问码和 ED2K 链接，必须配置 API Key，并建议只通过 HTTPS 反向代理公开。
+通过 TMDB ID 查询本地已关联作品及其全部资源。必须配置 API Key，并建议只通过 HTTPS 反向代理公开。
+
+默认响应**脱敏**：只返回字段白名单、`url_masked`、`access_code_masked`、`has_access_code`，不返回 `raw_text`、`metadata_json`、导入路径或候选证据。确实需要分享链接的调用方显式追加 `include_links=true`，此时返回 `url` 与 `access_code`，服务端会记录一条不含密钥的审计日志。
 
 ```dotenv
 MEDIA_API_KEY=change-this-to-a-long-random-key
@@ -169,10 +177,16 @@ X-API-Key: your-api-key
 
 ```sh
 curl -H 'X-API-Key: your-api-key' \
-  http://127.0.0.1:8088/api/media/tmdb/123/resources
+  'http://127.0.0.1:8088/api/media/tmdb/123/resources'
+
+# 需要完整分享链接时
+curl -H 'X-API-Key: your-api-key' \
+  'http://127.0.0.1:8088/api/media/tmdb/123/resources?include_links=true'
 ```
 
-成功响应包含 `media`（作品及 TMDB 元数据）和 `resources`（全部来源记录）。TMDB ID 不存在或本地没有对应作品时返回 `404`；未配置 Key 返回 `503`，Key 错误返回 `401`。当前接口为只读，不访问 TMDB 或 115，不检查分享实时有效性。
+成功响应包含 `media`（作品及 TMDB 元数据，字段白名单）和 `resources`（来源记录，默认脱敏）。TMDB ID 不存在或本地没有对应作品时返回 `404`；未配置 Key 返回 `503`，Key 错误返回 `401`。当前接口为只读，不访问 TMDB 或 115，不检查分享实时有效性。
+
+`/api/openapi.json` 默认关闭；本地调试可设置 `MEDIA_ENABLE_API_DOCS=1`，并用 `curl -H 'X-Admin-Token: …'` 取 schema（只有管理网段可访问，没有 Swagger 页面）。
 
 ## 资料库筛选
 

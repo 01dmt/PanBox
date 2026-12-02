@@ -2,17 +2,45 @@ from __future__ import annotations
 
 import json
 import tempfile
-import threading
 import unittest
-from http.server import ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
+from backend.admin_access import parse_admin_networks
+from backend.api_auth import AdminAuth
+from backend.fastapi_app import create_app
 from backend.repository import get_media, import_content, list_media, save_candidates
-from backend.server import MediaRequestHandler
 from backend.tmdb import TmdbClient, TmdbError
+
+try:
+    from live_server import live_server
+except ImportError:  # pragma: no cover
+    from tests.live_server import live_server
+
+ADMIN_TOKEN = "manual-search-admin-token-0123456789"
+
+
+def api_app(db: Path, directory: Path):
+    return create_app(
+        db,
+        static_dir=directory / "dist",
+        admin_auth=AdminAuth(
+            token=ADMIN_TOKEN,
+            token_source="env",
+            networks=parse_admin_networks("127.0.0.1/32"),
+        ),
+        start_worker=False,
+        ingestion_config_path=directory / "ingestion.json",
+    )
+
+
+def api_request(base: str, path: str, *, data=None, content_type="application/json"):
+    headers = {"X-Admin-Token": ADMIN_TOKEN}
+    if data is not None:
+        headers["Content-Type"] = content_type
+    return Request(base + path, data=data, headers=headers)
 
 
 class ManualTmdbSearchTests(unittest.TestCase):
@@ -87,58 +115,45 @@ class ManualTmdbSearchTests(unittest.TestCase):
             mid = list_media(db_path=db)["items"][0]["id"]
             save_candidates(mid, [{"tmdb_id": 3, "media_type": "movie", "title": "Kept", "score": 0.9}], "review", db_path=db)
             before = get_media(mid, db)
-            handler = type("TestHandler", (MediaRequestHandler,), {"db_path": db, "log_message": lambda *args: None})
-            server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
-            thread = threading.Thread(target=server.serve_forever, daemon=True)
-            thread.start()
-            try:
-                base = f"http://127.0.0.1:{server.server_port}/api/tmdb/search"
-                with patch("backend.server.TmdbClient", return_value=self.client), patch("backend.share115.Share115Client._fetch_page", side_effect=AssertionError("must not access 115")):
-                    with urlopen(base + "?q=Sakura&type=tv&page=2&include_adult=true", timeout=5) as response:
-                        payload = json.load(response)
-                    self.assertEqual(payload["page"], 2)
-                    self.assertTrue(payload["include_adult"])
-                    self.assertEqual(get_media(mid, db), before)
-                    self.assertNotIn("api_key", json.dumps(payload))
-                    with self.assertRaises(HTTPError) as error:
-                        urlopen(base + "?q=Sakura&page=0", timeout=5)
-                    self.assertEqual(error.exception.code, 400)
-                    self.client.request.side_effect = TmdbError("unavailable")
-                    with self.assertRaises(HTTPError) as error:
-                        urlopen(base + "?q=Sakura", timeout=5)
-                    self.assertEqual(error.exception.code, 502)
-            finally:
-                server.shutdown()
-                server.server_close()
-                thread.join()
+            app = api_app(db, Path(directory))
+            with live_server(app) as base, patch(
+                "backend.fastapi_app.TmdbClient", return_value=self.client
+            ), patch("backend.share115.Share115Client._fetch_page", side_effect=AssertionError("must not access 115")):
+                url = base + "/api/tmdb/search"
+                with urlopen(api_request(base, "/api/tmdb/search?q=Sakura&type=tv&page=2&include_adult=true"), timeout=10) as response:
+                    payload = json.load(response)
+                self.assertEqual(payload["page"], 2)
+                self.assertTrue(payload["include_adult"])
+                self.assertEqual(get_media(mid, db), before)
+                self.assertNotIn("api_key", json.dumps(payload))
+                with self.assertRaises(HTTPError) as error:
+                    urlopen(api_request(base, "/api/tmdb/search?q=Sakura&page=0"), timeout=10)
+                self.assertEqual(error.exception.code, 422)
+                self.client.request.side_effect = TmdbError("unavailable")
+                with self.assertRaises(HTTPError) as error:
+                    urlopen(api_request(base, "/api/tmdb/search?q=Sakura"), timeout=10)
+                self.assertEqual(error.exception.code, 502)
 
     def test_a_manual_result_can_be_linked_through_the_existing_api(self):
         with tempfile.TemporaryDirectory() as directory:
             db = Path(directory) / "test.db"
             import_content("Sakura (2020) https://115.com/s/test", "test.txt", db_path=db)
             mid = list_media(db_path=db)["items"][0]["id"]
-            handler = type("TestHandler", (MediaRequestHandler,), {"db_path": db, "log_message": lambda *args: None})
-            server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
-            thread = threading.Thread(target=server.serve_forever, daemon=True)
-            thread.start()
-            try:
-                base = f"http://127.0.0.1:{server.server_port}"
-                details = {"tmdb_id": 10, "media_type": "tv", "title": "Sakura", "release_date": "2020-01-01"}
-                with patch("backend.server.TmdbClient", return_value=self.client), patch.object(self.client, "details", return_value=details) as lookup:
-                    with urlopen(base + "/api/tmdb/search?q=Sakura", timeout=5) as response:
-                        candidate = json.load(response)["results"][-1]
-                    request = Request(base + f"/api/media/{mid}/tmdb/link", data=json.dumps({
-                        "tmdb_id": candidate["tmdb_id"], "media_type": candidate["media_type"], "method": "manual",
-                    }).encode(), headers={"Content-Type": "application/json"})
-                    with urlopen(request, timeout=5) as response:
-                        linked = json.load(response)
-                    lookup.assert_called_once_with("tv", 10)
-                    self.assertEqual((linked["tmdb_status"], linked["tmdb_id"], linked["tmdb_media_type"], linked["match_method"]), ("matched", 10, "tv", "manual"))
-                    self.assertEqual(linked["source_count"], 1)
-            finally:
-                server.shutdown()
-                server.server_close()
-                thread.join()
+            app = api_app(db, Path(directory))
+            details = {"tmdb_id": 10, "media_type": "tv", "title": "Sakura", "release_date": "2020-01-01"}
+            with live_server(app) as base, patch(
+                "backend.fastapi_app.TmdbClient", return_value=self.client
+            ), patch.object(self.client, "details", return_value=details) as lookup:
+                with urlopen(api_request(base, "/api/tmdb/search?q=Sakura"), timeout=10) as response:
+                    candidate = json.load(response)["results"][-1]
+                request = api_request(base, f"/api/media/{mid}/tmdb/link", data=json.dumps({
+                    "tmdb_id": candidate["tmdb_id"], "media_type": candidate["media_type"], "method": "manual",
+                }).encode())
+                with urlopen(request, timeout=10) as response:
+                    linked = json.load(response)
+            lookup.assert_called_once_with("tv", 10)
+            self.assertEqual((linked["tmdb_status"], linked["tmdb_id"], linked["tmdb_media_type"], linked["match_method"]), ("matched", 10, "tv", "manual"))
+            self.assertEqual(linked["source_count"], 1)
 
 
 if __name__ == "__main__":

@@ -36,6 +36,7 @@ import Re0PosterGrid from "./components/Re0PosterGrid";
 import Re0MovieDetail from "./components/Re0MovieDetail";
 import ResourceLibrary, { PersonResources, ResourceDetail } from "./components/ResourceLibrary";
 import ResourceFilterToolbar from "./components/ResourceFilterToolbar";
+import { openOrCopyLink } from "./lib/links";
 import {
   RESOURCE_DEFAULTS,
   defaultMediaFilters,
@@ -51,6 +52,7 @@ import {
 const DATA_VIEWS = new Set(["library", "movies", "tv", "resources", "pending", "duplicates"]);
 
 const VIEW_PATHS = Object.freeze({
+  dashboard: "/dashboard",
   movies: "/movies",
   tv: "/tv",
   library: "/library",
@@ -58,7 +60,6 @@ const VIEW_PATHS = Object.freeze({
   pending: "/pending",
   duplicates: "/duplicates",
   imports: "/imports",
-  dashboard: "/dashboard",
   settings: "/settings",
 });
 
@@ -66,7 +67,7 @@ const PATH_VIEWS = Object.freeze(
   Object.fromEntries(Object.entries(VIEW_PATHS).map(([view, path]) => [path, view])),
 );
 
-const DEFAULT_VIEW = "movies";
+const DEFAULT_VIEW = "dashboard";
 const IMPORT_STATUS_VALUES = new Set(["all", "imported", "failed", "duplicate", "ignored"]);
 
 
@@ -359,20 +360,22 @@ export default function App() {
       return undefined;
     }
     let active = true;
+    const controller = new AbortController();
     setSelectedItem(null);
     setDetailLoading(true);
-    getMediaDetail(selectedId)
+    getMediaDetail(selectedId, controller.signal)
       .then((item) => {
         if (active) setSelectedItem(item);
       })
       .catch((nextError) => {
-        if (active) setError(nextError.message);
+        if (active && nextError.name !== "AbortError") setError(nextError.message);
       })
       .finally(() => {
         if (active) setDetailLoading(false);
       });
     return () => {
       active = false;
+      controller.abort();
     };
   }, [selectedId, view]);
 
@@ -382,13 +385,14 @@ export default function App() {
       return undefined;
     }
     let active = true;
+    const controller = new AbortController();
     setSelectedResource(null);
     setResourceDetailLoading(true);
-    getResourceDetail(resourceParam)
+    getResourceDetail(resourceParam, controller.signal)
       .then((item) => { if (active) setSelectedResource(item); })
-      .catch((nextError) => { if (active) setError(nextError.message); })
+      .catch((nextError) => { if (active && nextError.name !== "AbortError") setError(nextError.message); })
       .finally(() => { if (active) setResourceDetailLoading(false); });
-    return () => { active = false; };
+    return () => { active = false; controller.abort(); };
   }, [resourceParam, view]);
 
   const closeDetails = useCallback(() => {
@@ -653,7 +657,8 @@ export default function App() {
       const item = selectedResource?.id === resourceId ? selectedResource : await getResourceDetail(resourceId);
       if (!item?.url) throw new Error("来源链接暂不可用。");
       if (action === "open") {
-        window.open(item.url, "_blank", "noopener,noreferrer");
+        const result = await openOrCopyLink(item.url);
+        if (result === "ed2k-copied") setNotice("ED2K 链接已复制，请使用下载客户端打开。");
       } else {
         await navigator.clipboard.writeText(item.url);
         setNotice("分享链接已复制。 ");
@@ -888,6 +893,7 @@ export default function App() {
                       page={resourcePageData.page}
                       pages={resourcePageData.pages}
                       pageSize={resourceFilters.pageSize}
+                      layoutMode={resourceLayoutMode}
                       onPageChange={(page) => changeResourceFilters({ page })}
                       onPageSizeChange={(pageSize) => changeResourceFilters({ pageSize })}
                       onAction={handleResourceAction}

@@ -3130,6 +3130,10 @@ select:focus-visible {
   border-radius: 10px;
   transition: transform .2s ease;
   flex-shrink: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
 }
 .shell-brand:hover {
   transform: translateY(-1px);
@@ -3897,6 +3901,8 @@ select:focus-visible {
   cursor: pointer;
   text-align: left;
   outline: none;
+  font: inherit;
+  color: inherit;
 }
 
 .re0-card-surface {
@@ -5635,6 +5641,12 @@ select:focus-visible {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.resource-access-reveal {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  justify-self: end;
 }
 .resource-detail-link code.code-highlight {
   border-color: color-mix(in srgb, var(--accent) 40%, transparent);
@@ -8848,3 +8860,52 @@ select:focus-visible {
   .pending-more { flex: 1 1 auto; justify-content: center; }
   .pending-reset { display: none; }
 }
+
+/* 管理访问令牌闸门：在拿到 X-Admin-Token 之前不渲染任何管理页面。 */
+.admin-gate {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 100dvh;
+  padding: 24px 16px;
+  background:
+    radial-gradient(circle at 50% 0%, rgba(56, 189, 248, 0.16), transparent 55%),
+    var(--bg, #09090e);
+}
+
+.admin-gate-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  width: min(420px, 100%);
+  padding: 28px 24px;
+  border: 1px solid var(--border, rgba(255, 255, 255, 0.12));
+  border-radius: 18px;
+  background: var(--panel, rgba(17, 18, 26, 0.92));
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.45);
+}
+
+.admin-gate-card > svg { color: var(--teal, #2dd4bf); }
+.admin-gate-card h1 { margin: 0; font-size: 20px; }
+.admin-gate-card p { margin: 0; font-size: 13px; line-height: 1.6; color: var(--muted, #a1a1b5); }
+.admin-gate-card p code {
+  margin: 0 2px;
+  padding: 1px 5px;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.08);
+  font-size: 12px;
+}
+.admin-gate-card label { display: flex; flex-direction: column; gap: 6px; font-size: 12px; color: var(--muted, #a1a1b5); }
+.admin-gate-card input {
+  width: 100%;
+  padding: 10px 12px;
+  border: 1px solid var(--border, rgba(255, 255, 255, 0.14));
+  border-radius: 10px;
+  background: rgba(0, 0, 0, 0.28);
+  color: inherit;
+  font: inherit;
+}
+.admin-gate-card input:focus-visible { outline: 2px solid var(--teal, #2dd4bf); outline-offset: 1px; }
+.admin-gate-card .button { display: inline-flex; align-items: center; justify-content: center; gap: 6px; }
+.admin-gate-hint { display: flex; align-items: center; gap: 6px; }
+.admin-gate-error { color: var(--coral, #f87171); }
