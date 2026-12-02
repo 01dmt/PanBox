@@ -1810,9 +1810,9 @@ def save_candidates(
             """
             UPDATE media_items
             SET tmdb_status = ?, last_tmdb_error = ?, updated_at = ?
-            WHERE id = ?
+            WHERE id = ? AND (tmdb_status != 'matched' OR tmdb_status IS NULL OR ? = 'matched')
             """,
-            (status, error, now, media_id),
+            (status, error, now, media_id, status),
         )
         if status == "review":
             # 候选已生成但尚未人工确认：用最优候选的海报做临时展示，
@@ -1908,6 +1908,7 @@ def link_tmdb(
     db_path: str | Path | None = None,
     *,
     canonical_year: int | None = None,
+    only_if_unmatched: bool = False,
 ) -> int:
     if canonical_year is not None and (isinstance(canonical_year, bool) or not isinstance(canonical_year, int) or not 1870 <= canonical_year <= 2100):
         raise ValueError("无效的核验年份。")
@@ -1915,7 +1916,7 @@ def link_tmdb(
     tmdb_id = int(details["tmdb_id"])
     now = utc_now()
     with connect(db_path) as connection:
-        connection.execute(
+        cursor = connection.execute(
             """
             UPDATE media_items
             SET
@@ -1926,7 +1927,7 @@ def link_tmdb(
                 last_tmdb_error = NULL,
                 media_type = ?,
                 updated_at = ?
-            WHERE id = ?
+            WHERE id = ? AND (? = 0 OR tmdb_id IS NULL)
             """,
             (
                 tmdb_id,
@@ -1945,8 +1946,12 @@ def link_tmdb(
                 media_type,
                 now,
                 media_id,
+                int(only_if_unmatched),
             ),
         )
+
+        if not cursor.rowcount:
+            return media_id
 
         duplicate = connection.execute(
             """

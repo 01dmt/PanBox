@@ -274,6 +274,7 @@ FastAPI 路由只在没有阻塞 I/O 时使用 `async def`；SQLite 查询、文
 | GET | `/api/resources` | 来源列表；`resource_group=all/media/person/series/music/nsfw/other/unrecognized` 指定固定分类，其他参数用于类内筛选；人物页可附加 `aggregate=person`，合集页可附加 `aggregate=series`；`include_resources=false` 只返回分组头，来源在点开分组后加载 |
 | GET | `/api/resources/group` | 读取单个分组详情；`group_id=`、`aggregate=person/series` 及与列表一致的筛选参数，返回该分组的全部来源 |
 | POST | `/api/tmdb/sync` | 批量匹配待处理作品 |
+| POST/GET | `/api/tmdb/sync/background` | 启动或查询网页批量匹配任务；同一数据库同时只运行一个任务 |
 | GET | `/api/ingestion/records` | 入库记录和今日数量；`status=` 按事件状态筛选，`q=` 搜索频道/原文/链接/媒体 |
 | GET | `/api/ingestion/records/{id}` | 查看单条入库消息明细 |
 | POST | `/api/ingestion/records/{id}/retry` | 重试单条入库记录的未成功来源（已入库来源不重复探测） |
@@ -285,6 +286,8 @@ FastAPI 路由只在没有阻塞 I/O 时使用 `async def`；SQLite 查询、文
 | GET | `/api/resources/{resource_id}/access` | 显式取出完整分享链接与提取码；需管理令牌并写审计日志 |
 
 `.env` 只保存本机凭证，不得提交或打印：
+
+入库恢复使用数据库目录下 `.ingestion-locks` 的共享文件锁协调服务和导入进程；该目录必须与数据库一起位于支持 `flock` 的共享本地文件系统，不能在进程运行期间删除。已校验但尚未入库的链接会继续处理；原文无法重新提取的链接退避并在达到重试上限后停止。
 
 ```dotenv
 TMDB_API_TOKEN=

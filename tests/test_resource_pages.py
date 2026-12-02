@@ -16,6 +16,12 @@ class _Response(io.BytesIO):
 
 
 class ResourcePageTests(unittest.TestCase):
+    def test_extracts_non_115_share_hrefs(self) -> None:
+        html = b"<a href='https://123pan.com/s/abc'>123</a><a href='https://guangyapan.com/s/xyz'>cloud</a>"
+        with patch("backend.resource_pages.urlopen", return_value=_Response(html)):
+            _, body = fetch_resource_page("https://telegra.ph/test")
+        self.assertIn("https://123pan.com/s/abc", body)
+        self.assertIn("https://guangyapan.com/s/xyz", body)
     def test_extracts_title_and_sources_from_telegraph_html(self) -> None:
         html = """
         <html><head><title>Chen – Telegraph</title>

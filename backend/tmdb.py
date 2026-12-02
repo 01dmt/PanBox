@@ -5,6 +5,7 @@ import math
 import os
 import re
 import time
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from difflib import SequenceMatcher
@@ -39,6 +40,7 @@ from .repository import (
     save_imdb_lookup,
 )
 from .share115 import cleanup_cancelled_shares, inspect_resource
+from .schema import resolve_db_path
 
 
 API_BASE = "https://api.themoviedb.org/3"
@@ -1649,6 +1651,7 @@ def search_media(
         details = normalize_details(message_candidate["payload"], message_candidate["media_type"])
         linked_id = link_tmdb(
             media_id, details, float(message_candidate.get("score") or 0.9), "message_evidence", db_path,
+            only_if_unmatched=True,
         )
         save_candidates(linked_id, candidates, "matched", None, db_path)
         save_imdb_lookup(linked_id, imdb_evidence, db_path)
@@ -1675,6 +1678,7 @@ def search_media(
         linked_id = link_tmdb(
             media_id, details, top["score"], "auto", db_path,
             canonical_year=imdb_identity["year"] if imdb_identity else None,
+            only_if_unmatched=True,
         )
         save_imdb_lookup(linked_id, imdb_evidence, db_path)
         return {
@@ -1699,6 +1703,7 @@ def bulk_match(
     progress: Callable[[dict[str, Any]], None] | None = None,
     series_only: bool = False,
     auto_link: bool = True,
+    progress_every: int = 25,
 ) -> dict[str, Any]:
     """Search TMDB for every media that is not matched yet.
 
@@ -1727,7 +1732,7 @@ def bulk_match(
         results["removed_sources"] += removed_sources
         if status in results:
             results[status] += 1
-        if progress and results["processed"] % 25 == 0:
+        if progress and results["processed"] % max(1, progress_every) == 0:
             progress(results)
 
     if workers <= 1:
@@ -1740,3 +1745,40 @@ def bulk_match(
         for status, removed_sources in pool.map(run, media_ids):
             record(status, removed_sources)
     return results
+
+
+_SYNC_LOCK = threading.Lock()
+_SYNC_STATE: dict[str, dict[str, Any]] = {}
+
+
+def bulk_match_status(db_path=None) -> dict[str, Any]:
+    with _SYNC_LOCK:
+        return dict(_SYNC_STATE.get(str(resolve_db_path(db_path)), {"running": False}))
+
+
+def start_bulk_match(limit: int, db_path=None) -> dict[str, Any]:
+    client = TmdbClient()
+    if not client.configured:
+        raise TmdbError("TMDB 未配置。请先设置本机 API 凭据。")
+    key = str(resolve_db_path(db_path))
+    with _SYNC_LOCK:
+        current = _SYNC_STATE.get(key)
+        if current and current.get("running"):
+            return dict(current)
+        state = {"running": True, "processed": 0, "matched": 0, "review": 0, "not_found": 0, "error": None}
+        _SYNC_STATE[key] = state
+
+    def progress(result):
+        with _SYNC_LOCK:
+            state.update(result)
+
+    def run():
+        try:
+            result = bulk_match(limit, db_path=db_path, client=client, workers=4, progress=progress, progress_every=1)
+        except Exception:
+            result = {"error": "批量匹配失败，请查看服务日志。"}
+        with _SYNC_LOCK:
+            state.update(result, running=False)
+
+    threading.Thread(target=run, name="panbox-tmdb-sync", daemon=True).start()
+    return bulk_match_status(db_path)

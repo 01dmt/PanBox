@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -11,8 +12,9 @@ from urllib.request import Request, urlopen
 from backend.admin_access import parse_admin_networks
 from backend.api_auth import AdminAuth
 from backend.fastapi_app import create_app
-from backend.repository import get_media, import_content, list_media, save_candidates
-from backend.tmdb import TmdbClient, TmdbError
+from backend.repository import get_media, import_content, link_tmdb, list_media, save_candidates
+from backend.schema import connect
+from backend.tmdb import TmdbClient, TmdbError, bulk_match_status, start_bulk_match
 
 try:
     from live_server import live_server
@@ -54,6 +56,41 @@ class ManualTmdbSearchTests(unittest.TestCase):
             {"id": 13, "media_type": "movie", "title": "Sakura", "release_date": ""},
         ]
         self.client.request = Mock(return_value={"results": self.rows, "total_pages": 3, "total_results": 50})
+
+    def test_automatic_match_cannot_overwrite_confirmed_identity(self):
+        with tempfile.TemporaryDirectory() as directory:
+            db = Path(directory) / "test.db"
+            result = import_content("Film (2024) https://115.com/s/guard", "test", db_path=db)
+            media_id = result["media_ids"][0]
+            link_tmdb(media_id, {"tmdb_id": 42, "media_type": "movie", "title": "Manual"}, 1, "manual", db)
+            save_candidates(media_id, [], "review", db_path=db)
+            link_tmdb(media_id, {"tmdb_id": 99, "media_type": "movie", "title": "Auto"}, 1, "auto", db, only_if_unmatched=True)
+            with connect(db) as connection:
+                row = connection.execute("SELECT tmdb_id, tmdb_status, tmdb_title FROM media_items WHERE id=?", (media_id,)).fetchone()
+            self.assertEqual(tuple(row), (42, "matched", "Manual"))
+
+    def test_background_match_returns_immediately_and_deduplicates(self):
+        started, release = threading.Event(), threading.Event()
+        def run(*args, **kwargs):
+            started.set()
+            release.wait(2)
+            return {"processed": 1, "matched": 1}
+        with tempfile.TemporaryDirectory() as directory, patch("backend.tmdb.TmdbClient") as client, patch("backend.tmdb.bulk_match", side_effect=run) as match:
+            client.return_value.configured = True
+            db = Path(directory) / "test.db"
+            try:
+                self.assertTrue(start_bulk_match(20, db)["running"])
+                self.assertTrue(started.wait(1))
+                self.assertTrue(start_bulk_match(20, db)["running"])
+                self.assertEqual(match.call_count, 1)
+            finally:
+                release.set()
+            for _ in range(100):
+                state = bulk_match_status(db)
+                if not state["running"]:
+                    break
+                threading.Event().wait(0.01)
+            self.assertEqual(state["matched"], 1)
 
     def test_manual_results_preserve_order_types_and_different_years_without_scoring(self):
         result = self.client.manual_search(" Sakura ")

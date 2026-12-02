@@ -72,7 +72,7 @@ from .resources import (
 from .schema import ROOT_DIR, init_db, resolve_db_path
 from .share115 import Share115Error
 from .share_audit import audit_status, pause_audit
-from .tmdb import TmdbClient, TmdbError, bulk_match, search_media
+from .tmdb import TmdbClient, TmdbError, bulk_match, bulk_match_status, start_bulk_match, search_media
 from .telegram_avatar import cache_channel_avatar, cached_channel_avatar, normalize_channel_username
 
 DIST_DIR = ROOT_DIR / "frontend" / "dist"
@@ -767,6 +767,14 @@ def create_app(
     @app.post("/api/tmdb/sync", dependencies=admin_only)
     def tmdb_sync(payload: Optional[TmdbSyncRequest] = None):
         return bulk_match(payload.limit if payload else 20, db_path=db())
+
+    @app.post("/api/tmdb/sync/background", dependencies=admin_only)
+    def tmdb_sync_background(payload: Optional[TmdbSyncRequest] = None):
+        return start_bulk_match(payload.limit if payload else 20, db_path=db())
+
+    @app.get("/api/tmdb/sync/background", dependencies=admin_only)
+    def tmdb_sync_background_status():
+        return bulk_match_status(db())
 
     @app.post("/api/share-audit/pause", dependencies=admin_only)
     def pause(): pause_audit(db()); return audit_status(db())

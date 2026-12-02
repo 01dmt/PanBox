@@ -7,6 +7,8 @@ from html.parser import HTMLParser
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
+from .importers import SHARE_URL_RE
+
 
 RESOURCE_PAGE_RE = re.compile(r"https?://[^\s<>]+", re.IGNORECASE)
 RESOURCE_PAGE_HOSTS = {"telegra.ph", "files.catbox.moe"}
@@ -77,7 +79,7 @@ class _TelegraphParser(HTMLParser):
 
 def _is_supported_source(url: str) -> bool:
     lowered = url.lower()
-    return lowered.startswith("ed2k://") or bool(re.match(r"https?://(?:www\.)?115(?:cdn)?\.com/s/", lowered))
+    return lowered.startswith("ed2k://") or bool(SHARE_URL_RE.match(url))
 
 
 def _page_title(parser: _TelegraphParser) -> str | None:

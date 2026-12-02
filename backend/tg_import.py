@@ -160,11 +160,7 @@ def existing_message_ids(*, channel_username: str | None, channel_id: str | None
 
 
 def clear_interrupted_events(*, channel_username: str | None, channel_id: str | None, db_path=None) -> int:
-    """清掉上次导入中断留下的 `queued` 半截记录，返回删除条数。
-
-    `receive` 对已存在的事件只会回放当时的状态、不会重新处理，所以必须先删掉这些
-    半截记录，对应的消息才能重新进入入库链路补完；删除会级联清掉它们的来源明细。
-    """
+    """统计待恢复事件，不删除可能正由服务进程处理的记录。"""
     clauses = ["service='telegram'", "status='queued'"]
     params: list[str] = []
     if channel_username:
@@ -177,16 +173,15 @@ def clear_interrupted_events(*, channel_username: str | None, channel_id: str | 
         return 0
     with connect(db_path) as db:
         try:
-            cursor = db.execute(f"DELETE FROM ingestion_events WHERE {' AND '.join(clauses)}", params)
+            row = db.execute(f"SELECT COUNT(*) FROM ingestion_events WHERE {' AND '.join(clauses)}", params).fetchone()
         except sqlite3.OperationalError:
             return 0
-        deleted = int(cursor.rowcount or 0)
-    return max(deleted, 0)
+        return int(row[0])
 
 
 def _default_receiver(db_path, *, auto_match: bool = True) -> Callable[[dict[str, Any]], dict[str, Any]]:
     def _receive_sync(body: dict[str, Any]) -> dict[str, Any]:
-        return receive(body, db_path, background=False, auto_match=auto_match)
+        return receive(body, db_path, background=False, auto_match=auto_match, resume_queued=True)
 
     return _receive_sync
 
@@ -255,7 +250,7 @@ def import_export(
     resolved_username = identity["channel_username"]
     resolved_name = identity["channel_name"]
 
-    # 上次导入被打断会留下 queued 半截记录：先清掉，这些消息才能重新进入链路补完。
+    # 原地恢复 queued 记录，避免删除服务进程正在处理的事件。
     requeued = 0 if dry_run else clear_interrupted_events(
         channel_username=resolved_username, channel_id=resolved_id, db_path=db_path
     )

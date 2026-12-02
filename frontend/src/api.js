@@ -252,8 +252,12 @@ export function unlinkTmdb(mediaId) {
 }
 
 export function syncPending(limit = 20) {
-  return request("/api/tmdb/sync", {
+  return request("/api/tmdb/sync/background", {
     method: "POST",
     body: JSON.stringify({ limit }),
   });
+}
+
+export function getSyncStatus() {
+  return request("/api/tmdb/sync/background");
 }

@@ -9,7 +9,7 @@ from unittest.mock import patch
 from pathlib import Path
 
 from backend.importers import ParsedSource
-from backend.ingestion import _auto_match_media, _lsp115_person_context, get_event, receive, reprocess_ignored
+from backend.ingestion import _auto_match_media, _event_lock, _finalize_event, _lsp115_person_context, _retry_event, get_event, receive, reprocess_ignored
 from backend.repository import _format_ingestion_episode_labels, get_media, get_stats, import_content, list_ingestion_records, list_media, pending_media_ids
 from backend.schema import connect
 from backend.share115 import Share115Error
@@ -38,6 +38,51 @@ class IngestionTests(unittest.TestCase):
                 return event
             time.sleep(0.01)
         self.fail("ingestion event remained queued")
+
+    def test_recovery_respects_existing_event_lock(self):
+        body = {"event_id": "locked", "source": {"service": "test"}, "message": {"text": "Test https://115.com/s/lock"}}
+        with patch("backend.ingestion.get_task_queue") as queue:
+            event = receive(body, self.db_path)
+            self.assertTrue(queue.return_value.submit.called)
+        with _event_lock(event["id"], self.db_path):
+            result = receive(body, self.db_path, background=False, resume_queued=True)
+            self.assertEqual(result["status"], "queued")
+        self.assertEqual(receive(body, self.db_path, background=False, resume_queued=True)["status"], "imported")
+
+    def test_validated_link_resumes_without_rechecking_provider(self):
+        body = {"event_id": "resume", "source": {"service": "test"}, "message": {"text": "Film https://115.com/s/resume"}}
+        with patch("backend.ingestion.get_task_queue"):
+            event = receive(body, self.db_path)
+        from backend.importers import iter_sources
+        source = list(iter_sources(body["message"]["text"], "mixed"))[0]
+        with connect(self.db_path) as db:
+            db.execute("INSERT INTO ingestion_links(ingestion_id, source_key, provider, source_type, url, status) VALUES(?,?,?,?,?,'validated')", (event["id"], source.source_key, source.provider, source.source_type, source.url))
+        with patch("backend.ingestion._validate_source") as probe:
+            _retry_event(event["id"], self.db_path)
+        probe.assert_not_called()
+        self.assertEqual(get_event(event["id"], self.db_path)["status"], "imported")
+
+    def test_mixed_error_is_not_hidden_by_invalid_link(self):
+        body = {"event_id": "mixed", "source": {"service": "test"}, "message": {"text": "Film https://115.com/s/mixed"}}
+        with patch("backend.ingestion.get_task_queue"):
+            event = receive(body, self.db_path)
+        with connect(self.db_path) as db:
+            for key, status in [("a", "inserted"), ("b", "invalid"), ("c", "error")]:
+                db.execute("INSERT INTO ingestion_links(ingestion_id, source_key, provider, source_type, url, status, error) VALUES(?,?,?,?,?,?,?)", (event["id"], key, "115", "share", "https://115.com/s/" + key, status, status))
+        _finalize_event(event["id"], self.db_path)
+        self.assertEqual(get_event(event["id"], self.db_path)["status"], "failed")
+        self.assertEqual(get_event(event["id"], self.db_path)["error"], "error")
+
+    def test_unrecoverable_source_backs_off_and_stops_at_limit(self):
+        body = {"event_id": "missing", "source": {"service": "test"}, "message": {"text": "Film"}}
+        with patch("backend.ingestion.get_task_queue"):
+            event = receive(body, self.db_path)
+        with connect(self.db_path) as db:
+            db.execute("INSERT INTO ingestion_links(ingestion_id, source_key, provider, source_type, url, status, validation_attempts) VALUES(?,?,?,?,?,'pending_validation',167)", (event["id"], "missing", "115", "share", "https://115.com/s/missing"))
+        _retry_event(event["id"], self.db_path)
+        result = get_event(event["id"], self.db_path)
+        self.assertEqual(result["links"][0]["status"], "error")
+        self.assertEqual(result["status"], "failed")
 
     def test_link_status_distinguishes_inserted_and_duplicate_sources(self) -> None:
         first = receive(

@@ -9,6 +9,9 @@ import uuid
 import os
 import queue
 import time
+import fcntl
+import hashlib
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import urlsplit
@@ -17,7 +20,7 @@ from .importers import detect_source_kind, iter_sources
 from .repository import import_content, save_candidates
 from .resource_metadata import clean_person_name, redact
 from .resource_pages import expand_resource_pages
-from .schema import connect, init_db
+from .schema import connect, init_db, resolve_db_path
 from .share115 import Share115Client, Share115Error
 from .share123 import Share123Client, Share123Error
 from .share_guangya import ShareGuangyaClient, ShareGuangyaError
@@ -43,6 +46,26 @@ _PERSON_LABEL_MARKERS = "🎂🏠📚🔖🤖🔍✈️📎🍿🍄"
 # Retryable validation failures back off to one hour; after ~7 days of real
 # attempts the link stops auto-retrying and stays inspectable as `error`.
 VALIDATION_MAX_ATTEMPTS = 168
+
+
+@contextmanager
+def _event_lock(ingestion_id: str, db_path=None):
+    """Nonblocking cross-process ownership of an event; the OS releases it on exit."""
+    key = hashlib.sha256(ingestion_id.encode()).hexdigest()
+    lock_dir = os.path.join(str(resolve_db_path(db_path).parent), ".ingestion-locks")
+    os.makedirs(lock_dir, mode=0o700, exist_ok=True)
+    # Lock striping bounds the number of files while preserving shared-volume
+    # coordination between the server container and import processes.
+    with open(os.path.join(lock_dir, key[:2]), "a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+            return
+        try:
+            yield True
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)
 
 
 class QueueFullError(RuntimeError):
@@ -397,7 +420,7 @@ def _refresh_channel_avatar(ingestion_id: str, source: dict[str, str | None], db
             db.execute("UPDATE ingestion_events SET channel_avatar_url = ? WHERE channel_username = ?", (avatar_url, username))
 
 
-def receive(body: dict[str, Any], db_path=None, *, background: bool = True, auto_match: bool = True) -> dict[str, Any]:
+def receive(body: dict[str, Any], db_path=None, *, background: bool = True, auto_match: bool = True, resume_queued: bool = False) -> dict[str, Any]:
     """接收一条消息；``background=False`` 时在调用线程里同步处理完再返回。
 
     Webhook 用默认的后台线程模式立刻返回 202；批量导入（`import-telegram`）用
@@ -422,6 +445,7 @@ def receive(body: dict[str, Any], db_path=None, *, background: bool = True, auto
     with _INIT_LOCK:
         init_db(db_path)
     ingestion_id = _event_id()
+    resumed = False
     with connect(db_path) as db:
         cursor = db.execute(
             """INSERT INTO ingestion_events
@@ -432,9 +456,12 @@ def receive(body: dict[str, Any], db_path=None, *, background: bool = True, auto
         )
         if cursor.rowcount == 0:
             existing = db.execute("SELECT id,status FROM ingestion_events WHERE service=? AND event_id=?", (service, event_id)).fetchone()
-            if existing:
+            if existing and not (resume_queued and existing["status"] == "queued"):
                 return {"accepted": True, "id": existing["id"], "event_id": event_id, "status": existing["status"], "duplicate": True}
-            raise sqlite3.IntegrityError("ingestion event was ignored but could not be read")
+            if not existing:
+                raise sqlite3.IntegrityError("ingestion event was ignored but could not be read")
+            ingestion_id = existing["id"]
+            resumed = True
     if background:
         try:
             get_task_queue(db_path).submit(
@@ -447,7 +474,7 @@ def receive(body: dict[str, Any], db_path=None, *, background: bool = True, auto
                            ("后台入库队列已满，请稍后重试。", ingestion_id))
             raise
         return {"accepted": True, "id": ingestion_id, "event_id": event_id, "status": "queued", "duplicate": False}
-    process(ingestion_id, text, db_path, auto_match=auto_match)
+    process(ingestion_id, text, db_path, auto_match=auto_match, _queued_only=resumed)
     with connect(db_path) as db:
         row = db.execute("SELECT status FROM ingestion_events WHERE id=?", (ingestion_id,)).fetchone()
     return {
@@ -500,13 +527,38 @@ def _set_event_status(ingestion_id: str, status: str, media_ids: set[int], error
         )
 
 
-def _validate_and_import(ingestion_id: str, text: str, sources, db_path=None, *, auto_match: bool = True) -> None:
+def _finalize_event(ingestion_id: str, db_path=None) -> None:
+    with connect(db_path) as db:
+        rows = db.execute("SELECT status, media_id, COALESCE(validation_error, error) AS reason FROM ingestion_links WHERE ingestion_id=? ORDER BY id", (ingestion_id,)).fetchall()
+    media_ids = {int(row["media_id"]) for row in rows if row["media_id"] is not None}
+    statuses = {row["status"] for row in rows}
+    if "pending_validation" in statuses or "validated" in statuses:
+        status = "pending_validation"
+        error = next((row["reason"] for row in rows if row["status"] == "pending_validation" and row["reason"]), None)
+    elif "error" in statuses:
+        status = "failed"
+        error = next((row["reason"] for row in rows if row["status"] == "error" and row["reason"]), "资源入库失败。")
+    elif "inserted" in statuses or "duplicate" in statuses:
+        status = "imported" if "inserted" in statuses else "duplicate"
+        error = next((row["reason"] for row in rows if row["status"] == "invalid" and row["reason"]), None)
+    else:
+        status = "failed"
+        error = next((row["reason"] for row in rows if row["reason"]), "链接暂未通过校验。")
+    _set_event_status(ingestion_id, status, media_ids, error, db_path)
+
+
+def _validate_and_import(ingestion_id: str, text: str, sources, db_path=None, *, auto_match: bool = True, _lock_held: bool = False, trusted_keys=frozenset()) -> None:
     """Run one event's validation unless another thread already owns it.
 
     The retry worker can see an event's freshly created ``pending_validation``
     links while the first probe is still running. Without this guard the second
     run imports the same sources again and downgrades them to ``duplicate``.
     """
+    if not _lock_held:
+        with _event_lock(ingestion_id, db_path) as acquired:
+            if acquired:
+                _validate_and_import(ingestion_id, text, sources, db_path, auto_match=auto_match, _lock_held=True, trusted_keys=trusted_keys)
+        return
     with _PROCESSING_LOCK:
         busy = ingestion_id in _PROCESSING_EVENTS
         if not busy:
@@ -514,13 +566,13 @@ def _validate_and_import(ingestion_id: str, text: str, sources, db_path=None, *,
     if busy:
         return
     try:
-        _run_validation_and_import(ingestion_id, text, sources, db_path, auto_match=auto_match)
+        _run_validation_and_import(ingestion_id, text, sources, db_path, auto_match=auto_match, trusted_keys=trusted_keys)
     finally:
         with _PROCESSING_LOCK:
             _PROCESSING_EVENTS.discard(ingestion_id)
 
 
-def _run_validation_and_import(ingestion_id: str, text: str, sources, db_path=None, *, auto_match: bool = True) -> None:
+def _run_validation_and_import(ingestion_id: str, text: str, sources, db_path=None, *, auto_match: bool = True, trusted_keys=frozenset()) -> None:
     """Validate extracted cloud shares, then import only the confirmed ones."""
     with connect(db_path) as db:
         for source in sources:
@@ -542,7 +594,7 @@ def _run_validation_and_import(ingestion_id: str, text: str, sources, db_path=No
     pending = []
     invalid = []
     for source in sources:
-        state, reason, count_attempt = _validate_source(source)
+        state, reason, count_attempt = ("valid", None, False) if source.source_key in trusted_keys else _validate_source(source)
         with connect(db_path) as db:
             if state == "valid":
                 valid_sources.append(source)
@@ -620,8 +672,8 @@ def _run_validation_and_import(ingestion_id: str, text: str, sources, db_path=No
                 db.execute(
                     "UPDATE ingestion_links SET status=?,"
                     " media_id=COALESCE(?, (SELECT media_id FROM source_records WHERE source_key=?)),"
-                    " error=NULL, validation_error=NULL WHERE ingestion_id=? AND source_key=?",
-                    (status, media_id, source.source_key, ingestion_id, source.source_key),
+                    " error=?, validation_error=NULL WHERE ingestion_id=? AND source_key=?",
+                    (status, media_id, source.source_key, "来源入库失败。" if status == "error" else None, ingestion_id, source.source_key),
                 )
 
     # A retry may only contain the links that were pending; retain media IDs
@@ -640,22 +692,25 @@ def _run_validation_and_import(ingestion_id: str, text: str, sources, db_path=No
     except Exception:
         logger.exception("episode suffix normalization failed ingestion_id=%s", ingestion_id)
 
-    if pending:
-        _set_event_status(ingestion_id, "pending_validation", media_ids, pending[0][1], db_path)
-    elif (valid_sources or media_ids) and not invalid:
-        with connect(db_path) as db:
-            counts = db.execute("SELECT SUM(status='inserted') AS inserted, SUM(status='error') AS errors FROM ingestion_links WHERE ingestion_id=?", (ingestion_id,)).fetchone()
-        _set_event_status(ingestion_id, "failed" if counts["errors"] else ("imported" if counts["inserted"] else "duplicate"), media_ids, None, db_path)
-    elif valid_sources:
-        _set_event_status(ingestion_id, "imported", media_ids, invalid[0][1] if invalid else None, db_path)
-    else:
-        _set_event_status(ingestion_id, "failed", media_ids, invalid[0][1] if invalid else "链接暂未通过校验。", db_path)
+    _finalize_event(ingestion_id, db_path)
 
     if media_ids and auto_match:
         _auto_match_media(media_ids, db_path)
 
 
-def process(ingestion_id: str, text: str, db_path=None, *, auto_match: bool = True) -> None:
+def process(ingestion_id: str, text: str, db_path=None, *, auto_match: bool = True, _queued_only: bool = False) -> None:
+    with _event_lock(ingestion_id, db_path) as acquired:
+        if not acquired:
+            return
+        if _queued_only:
+            with connect(db_path) as db:
+                row = db.execute("SELECT status FROM ingestion_events WHERE id=?", (ingestion_id,)).fetchone()
+            if not row or row["status"] != "queued":
+                return
+        _process_owned(ingestion_id, text, db_path, auto_match=auto_match)
+
+
+def _process_owned(ingestion_id: str, text: str, db_path=None, *, auto_match: bool = True) -> None:
     try:
         with connect(db_path) as db:
             event_source_row = db.execute(
@@ -671,7 +726,7 @@ def process(ingestion_id: str, text: str, db_path=None, *, auto_match: bool = Tr
             with connect(db_path) as db:
                 db.execute("UPDATE ingestion_events SET status='ignored', error=?, processed_at=? WHERE id=?", ("未提取到支持的 115、123、光鸭或 ED2K 资源。", _now(), ingestion_id))
             return
-        _validate_and_import(ingestion_id, expanded_text, sources, db_path, auto_match=auto_match)
+        _validate_and_import(ingestion_id, expanded_text, sources, db_path, auto_match=auto_match, _lock_held=True)
         # Do this after the import transaction is committed. A webhook should
         # acknowledge and retain its resources even if TMDB is unavailable;
         # successful matches are linked automatically by search_media.
@@ -681,43 +736,54 @@ def process(ingestion_id: str, text: str, db_path=None, *, auto_match: bool = Tr
             db.execute("UPDATE ingestion_events SET status='failed', error=?, processed_at=? WHERE id=?", (_safe_persisted_error(exc, 500), _now(), ingestion_id))
 
 
-def retry_pending_validations(limit: int = 100, db_path=None) -> dict[str, int]:
-    """Resume due validation links; state is durable across process restarts."""
-    bounded = min(max(int(limit), 1), 250)
-    with connect(db_path) as db:
-        rows = db.execute(
-            """
-            SELECT DISTINCT e.id, e.raw_text, e.channel_name, e.channel_username, e.message_url
-            FROM ingestion_events e JOIN ingestion_links l ON l.ingestion_id=e.id
-            WHERE l.status='pending_validation'
-              AND (l.next_retry_at IS NULL OR l.next_retry_at <= ?)
-            ORDER BY e.received_at LIMIT ?
-            """,
-            (_now(), bounded),
-        ).fetchall()
-    queued = 0
-    for row in rows:
+def _retry_event(ingestion_id: str, db_path=None) -> None:
+    with _event_lock(ingestion_id, db_path) as acquired:
+        if not acquired:
+            return
+        with connect(db_path) as db:
+            row = db.execute("SELECT id, raw_text, channel_name, channel_username, message_url FROM ingestion_events WHERE id=?", (ingestion_id,)).fetchone()
+            links = db.execute("SELECT source_key, status, validation_attempts FROM ingestion_links WHERE ingestion_id=? AND status IN ('pending_validation','validated') AND (next_retry_at IS NULL OR next_retry_at <= ?)", (ingestion_id, _now())).fetchall()
+        if not row or not links:
+            return
         event_source = dict(row)
         person_context = _lsp115_person_context(row["raw_text"], event_source)
         expanded = expand_resource_pages(row["raw_text"], inherited_heading=person_context)
-        sources = list(iter_sources(expanded, detect_source_kind(expanded), person_context=person_context, **_channel_parse_kwargs(event_source)))
-        with connect(db_path) as db:
-            pending_keys = {
-                item["source_key"] for item in db.execute(
-                    "SELECT source_key FROM ingestion_links WHERE ingestion_id=? AND status='pending_validation'",
-                    (row["id"],),
-                ).fetchall()
-            }
-        sources = [source for source in sources if source.source_key in pending_keys]
+        keys = {link["source_key"] for link in links}
+        sources = [source for source in iter_sources(expanded, detect_source_kind(expanded), person_context=person_context, **_channel_parse_kwargs(event_source)) if source.source_key in keys]
+        missing = keys - {source.source_key for source in sources}
+        if missing:
+            with connect(db_path) as db:
+                for link in links:
+                    if link["source_key"] not in missing:
+                        continue
+                    attempts = int(link["validation_attempts"] or 0) + 1
+                    status = "error" if attempts >= VALIDATION_MAX_ATTEMPTS else "pending_validation"
+                    delay = min(3600, 30 * (2 ** min(max(attempts - 1, 0), 6)))
+                    retry_at = datetime.fromtimestamp(datetime.now(timezone.utc).timestamp() + delay, timezone.utc).isoformat(timespec="seconds")
+                    reason = "无法从原始消息重新提取链接，请检查资源页或解析规则。"
+                    db.execute("UPDATE ingestion_links SET status=?, validation_attempts=?, next_retry_at=?, validation_error=?, error=? WHERE ingestion_id=? AND source_key=?", (status, attempts, retry_at if status != "error" else None, reason, reason, ingestion_id, link["source_key"]))
         if sources:
-            try:
-                admitted = get_task_queue(db_path).submit(
-                    _validate_and_import, row["id"], expanded, sources, db_path,
-                    task_key=f"event:{row['id']}"
-                )
-                queued += int(admitted)
-            except QueueFullError:
-                break
+            trusted = frozenset(link["source_key"] for link in links if link["status"] == "validated")
+            _validate_and_import(ingestion_id, expanded, sources, db_path, _lock_held=True, trusted_keys=trusted)
+        elif missing:
+            _finalize_event(ingestion_id, db_path)
+
+
+def retry_pending_validations(limit: int = 100, db_path=None) -> dict[str, int]:
+    """Resume durable pending or validated links through the bounded queue."""
+    bounded = min(max(int(limit), 1), 250)
+    task_queue = get_task_queue(db_path)
+    with task_queue._lock:
+        busy = [key[6:] for key in task_queue._task_keys if key.startswith("event:")]
+    excluded = " AND e.id NOT IN (" + ",".join("?" for _ in busy) + ")" if busy else ""
+    with connect(db_path) as db:
+        rows = db.execute("SELECT DISTINCT e.id FROM ingestion_events e JOIN ingestion_links l ON l.ingestion_id=e.id WHERE l.status IN ('pending_validation','validated') AND (l.next_retry_at IS NULL OR l.next_retry_at <= ?)" + excluded + " ORDER BY e.received_at LIMIT ?", (_now(), *busy, bounded)).fetchall()
+    queued = 0
+    for row in rows:
+        try:
+            queued += int(task_queue.submit(_retry_event, row["id"], db_path, task_key=f"event:{row['id']}"))
+        except QueueFullError:
+            break
     return {"queued": queued}
 
 
@@ -825,7 +891,7 @@ def resume_queued_ingestions(limit: int = 100, db_path=None) -> dict[str, int]:
         try:
             admitted = get_task_queue(db_path).submit(
                 process, row["id"], row["raw_text"], db_path,
-                task_key=f"event:{row['id']}"
+                _queued_only=True, task_key=f"event:{row['id']}"
             )
             queued += int(admitted)
         except QueueFullError:
