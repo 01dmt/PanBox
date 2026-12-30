@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any, Iterable, Optional
 
 from .importers import ParsedSource, canonical_share_url, content_digest, detect_source_kind, iter_sources, normalize_title
-from .schema import connect, init_db, resolve_db_path
+from .schema import connect, ensure_initialized, resolve_db_path
 from .resource_metadata import av_code, classify_metadata_pack, clean_person_name, infer_class
 from .collection_markers import COLLECTION_RE
 from .telegram_avatar import cache_channel_avatar, cached_channel_avatar, normalize_channel_username
@@ -157,7 +157,9 @@ def _compatible_media(
         # 人物条目按名字聚合：忽略年份（生日/文件名年份会让同一人裂成多条），
         # 优先命中已有人物条目；找不到时允许把同名占位条目提升为人物。
         rows = connection.execute(
-            "SELECT * FROM media_items WHERE normalized_title = ? ORDER BY resource_kind NOT IN ('person','series'), id",
+            """SELECT * FROM media_items WHERE normalized_title = ?
+               AND tmdb_id IS NULL AND tmdb_status != 'matched'
+               AND resource_kind IN ('person','media') ORDER BY resource_kind != 'person', id""",
             (normalized,),
         ).fetchall()
         return rows[0] if rows else None
@@ -177,6 +179,10 @@ def _compatible_media(
             (normalized,),
         ).fetchall()
 
+    # A same-named profile cannot absorb an ordinary film, in either import order.
+    rows = [row for row in rows if row["resource_kind"] != "person"]
+    if source.resource_kind == "series":
+        rows = [row for row in rows if row["tmdb_id"] is None and row["tmdb_status"] != "matched"]
     if not rows:
         return None
 
@@ -472,6 +478,9 @@ def _refresh_duplicate_source(
     if not row:
         return None
 
+    if source.resource_kind == "person" and (row["tmdb_id"] is not None or row["tmdb_status"] == "matched"):
+        return None
+
     old_media_id = int(row["media_id"])
     media_id = old_media_id
     # A parser correction may move an old unknown placeholder into the proper
@@ -542,6 +551,8 @@ def remove_cancelled_source(
     expected_url: str,
     expected_metadata: str | None,
     db_path: str | Path | None = None,
+    *,
+    probe_state: tuple[str, str | None] | None = None,
 ) -> dict[str, int]:
     result = {"removed": 0, "media_removed": 0}
     with connect(db_path) as connection:
@@ -552,10 +563,20 @@ def remove_cancelled_source(
         if not source:
             return result
         media_id = int(source["media_id"])
+        # A cached cancellation cannot supersede an independent availability
+        # check. Live probes may remove an available link only if unchanged.
+        if probe_state is None:
+            guard = """availability_status IN ('unknown','invalid') AND
+                       (last_checked_at IS NULL OR (availability_status='invalid'
+                        AND last_checked_at = json_extract(metadata_json, '$.share_snapshot.fetched_at')))"""
+            args = ()
+        else:
+            guard = "availability_status = ? AND last_checked_at IS ?"
+            args = probe_state
         deleted = connection.execute(
             """DELETE FROM source_records WHERE id = ? AND media_id = ? AND source_type = '115'
-            AND url = ? AND metadata_json IS ?""",
-            (source_id, media_id, expected_url, expected_metadata),
+            AND url = ? AND metadata_json IS ? AND """ + guard,
+            (source_id, media_id, expected_url, expected_metadata, *args),
         ).rowcount
         if not deleted:
             return result
@@ -587,7 +608,6 @@ def import_content(
     db_path: str | Path | None = None,
     parsed_sources: Iterable[ParsedSource] | None = None,
 ) -> dict[str, Any]:
-    init_db(db_path)
     actual_kind = detect_source_kind(content) if kind == "auto" else kind
     digest = content_digest(content)
     now = utc_now()
@@ -598,6 +618,7 @@ def import_content(
     affected_media_ids: set[int] = set()
 
     with connect(db_path) as connection:
+        ensure_initialized(connection, db_path)
         cursor = connection.execute(
             """
             INSERT INTO imports (
@@ -611,6 +632,7 @@ def import_content(
         sources = parsed_sources if parsed_sources is not None else iter_sources(content, actual_kind)
         for source in sources:
             total += 1
+            connection.execute("SAVEPOINT import_source")
             try:
                 # Parser upgrades must not create empty works for an already imported source.
                 source_keys = {source.source_key}
@@ -624,25 +646,29 @@ def import_content(
                     tuple(source_keys),
                 ).fetchone()
                 if existing:
-                    duplicates += 1
-                    duplicate_source_keys.append(source.source_key)
-                    affected_media_ids.add(int(existing["media_id"]))
                     moved_media_id = _refresh_duplicate_source(connection, int(existing["id"]), source)
+                    affected_media_ids.add(int(existing["media_id"]))
                     if moved_media_id is not None:
                         affected_media_ids.add(int(moved_media_id))
+                    duplicates += 1
+                    duplicate_source_keys.append(source.source_key)
                     continue
                 media_id = ensure_media(connection, source)
-                affected_media_ids.add(int(media_id))
                 if insert_source(connection, media_id, import_id, source):
+                    promote_collection_container(connection, media_id)
+                    affected_media_ids.add(int(media_id))
                     inserted += 1
                     inserted_source_keys.append(source.source_key)
-                    promote_collection_container(connection, media_id)
                 else:
+                    connection.execute("ROLLBACK TO import_source")
                     duplicates += 1
                     duplicate_source_keys.append(source.source_key)
             except Exception:
+                connection.execute("ROLLBACK TO import_source")
                 errors += 1
                 error_source_keys.append(source.source_key)
+            finally:
+                connection.execute("RELEASE import_source")
 
         refresh_metadata_flags(connection, affected_media_ids)
         connection.execute(
@@ -831,7 +857,7 @@ def _get_dashboard_overview_uncached(db_path: str | Path | None = None, days: in
     today_start_utc = datetime.combine(today, time.min).astimezone(timezone.utc).isoformat(timespec="seconds")
     tomorrow_start_utc = datetime.combine(today + timedelta(days=1), time.min).astimezone(timezone.utc).isoformat(timespec="seconds")
     yesterday_start_utc = datetime.combine(yesterday, time.min).astimezone(timezone.utc).isoformat(timespec="seconds")
-    yesterday_same_time_utc = datetime.combine(yesterday, local_now.timetz()).astimezone(timezone.utc).isoformat(timespec="seconds")
+    yesterday_same_time_utc = datetime.combine(yesterday, local_now.time()).astimezone(timezone.utc).isoformat(timespec="seconds")
     same_time = local_now.strftime("%H:%M:%S")
 
     with connect(db_path) as connection:
@@ -1380,14 +1406,26 @@ def list_media(
     }
 
 
-def get_media_by_tmdb_id(tmdb_id: int, db_path: str | Path | None = None) -> dict[str, Any] | None:
-    """Return the locally cached work and all its sources for a TMDB ID."""
+class AmbiguousTmdbId(ValueError):
+    pass
+
+
+def get_media_by_tmdb_id(tmdb_id: int, db_path: str | Path | None = None, *, media_type: str | None = None) -> dict[str, Any] | None:
+    """Movie and TV IDs live in separate TMDB namespaces."""
     with connect(db_path) as connection:
-        row = connection.execute(
-            "SELECT id FROM media_items WHERE tmdb_id = ? ORDER BY id LIMIT 1",
-            (tmdb_id,),
-        ).fetchone()
-    return get_media(int(row["id"]), db_path) if row else None
+        rows = connection.execute(
+            "SELECT id, tmdb_media_type FROM media_items WHERE tmdb_id = ?"
+            + (" AND tmdb_media_type = ?" if media_type else "") + " LIMIT 2",
+            (tmdb_id, media_type) if media_type else (tmdb_id,),
+        ).fetchall()
+    if len(rows) > 1:
+        raise AmbiguousTmdbId("该 TMDB ID 对应多个作品，请指定 media_type=movie 或 tv。")
+    if not rows:
+        return None
+    item = get_media(int(rows[0]["id"]), db_path)
+    if item and item["tmdb_id"] == tmdb_id and item["tmdb_media_type"] == rows[0]["tmdb_media_type"]:
+        return item
+    return None
 
 
 def list_series(q: str = "", db_path: str | Path | None = None) -> list[dict[str, Any]]:
@@ -1458,7 +1496,6 @@ def get_media(media_id: int, db_path: str | Path | None = None) -> dict[str, Any
                 SUM(s.source_type = '123') AS source_123_count,
                 SUM(s.source_type = 'guangya') AS source_guangya_count,
                 SUM(s.source_type = 'ed2k') AS source_ed2k_count,
-                SUM(s.file_size) AS total_bytes,
                 MAX(COALESCE(s.season_end, s.season)) AS max_season,
                 COUNT(DISTINCT CASE WHEN s.episode IS NOT NULL THEN printf('%d:%d', s.season, s.episode) END) AS episode_count
             FROM media_items m
@@ -1516,6 +1553,8 @@ def get_media(media_id: int, db_path: str | Path | None = None) -> dict[str, Any
         ).fetchall()
 
     result = dict(item)
+    sizes = [row["file_size"] for row in sources if row["file_size"] is not None]
+    result["total_bytes"] = sum(sizes) if sizes else None
     result["sources"] = [
         {**dict(row), "is_season_pack": row["season"] is not None and row["episode"] is None}
         for row in sources
@@ -1528,14 +1567,18 @@ def get_media(media_id: int, db_path: str | Path | None = None) -> dict[str, Any
 
 def save_imdb_lookup(media_id: int, evidence: dict[str, Any] | None, db_path: str | Path | None = None) -> None:
     with connect(db_path) as connection:
-        if evidence is None:
-            connection.execute("DELETE FROM imdb_lookups WHERE media_id = ?", (media_id,))
-        else:
-            connection.execute(
-                """INSERT INTO imdb_lookups (media_id, evidence_json, updated_at) VALUES (?, ?, ?)
-                ON CONFLICT(media_id) DO UPDATE SET evidence_json=excluded.evidence_json, updated_at=excluded.updated_at""",
-                (media_id, json.dumps(evidence, ensure_ascii=False), utc_now()),
-            )
+        _write_imdb_lookup(connection, media_id, evidence)
+
+
+def _write_imdb_lookup(connection, media_id, evidence):
+    if evidence is None:
+        connection.execute("DELETE FROM imdb_lookups WHERE media_id = ?", (media_id,))
+    else:
+        connection.execute(
+            """INSERT INTO imdb_lookups (media_id, evidence_json, updated_at) VALUES (?, ?, ?)
+            ON CONFLICT(media_id) DO UPDATE SET evidence_json=excluded.evidence_json, updated_at=excluded.updated_at""",
+            (media_id, json.dumps(evidence, ensure_ascii=False), utc_now()),
+        )
 
 
 def list_imports(limit: int = 50, db_path: str | Path | None = None) -> list[dict[str, Any]]:
@@ -1785,49 +1828,68 @@ def pending_media_ids(
     return [int(row["id"]) for row in rows]
 
 
+def _insert_candidates(connection, media_id, candidates, now):
+    for candidate in candidates:
+        connection.execute(
+            """
+            INSERT INTO tmdb_candidates (
+                media_id, tmdb_id, media_type, title, original_title, release_date,
+                poster_path, overview, score, payload_json, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(media_id, media_type, tmdb_id) DO NOTHING
+            """,
+            (
+                media_id,
+                candidate["tmdb_id"],
+                candidate["media_type"],
+                candidate["title"],
+                candidate.get("original_title"),
+                candidate.get("release_date"),
+                candidate.get("poster_path"),
+                candidate.get("overview"),
+                candidate["score"],
+                json.dumps({
+                    **candidate.get("payload", {}),
+                    "_match_evidence": candidate.get("match_evidence", {}),
+                }, ensure_ascii=False),
+                now,
+            ),
+        )
+
+
+def _identity_guard(expected):
+    if expected is None:
+        return "", ()
+    return " AND title = ? AND year IS ? AND media_type = ?", (
+        expected["title"], expected["year"], expected["media_type"],
+    )
+
+
 def save_candidates(
     media_id: int,
     candidates: Iterable[dict[str, Any]],
     status: str,
     error: str | None = None,
     db_path: str | Path | None = None,
-) -> None:
+    *,
+    expected=None,
+    imdb_evidence: dict[str, Any] | None = None,
+) -> bool:
     now = utc_now()
+    guard, args = _identity_guard(expected)
     with connect(db_path) as connection:
-        connection.execute("DELETE FROM tmdb_candidates WHERE media_id = ?", (media_id,))
-        for candidate in candidates:
-            connection.execute(
-                """
-                INSERT INTO tmdb_candidates (
-                    media_id, tmdb_id, media_type, title, original_title, release_date,
-                    poster_path, overview, score, payload_json, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    media_id,
-                    candidate["tmdb_id"],
-                    candidate["media_type"],
-                    candidate["title"],
-                    candidate.get("original_title"),
-                    candidate.get("release_date"),
-                    candidate.get("poster_path"),
-                    candidate.get("overview"),
-                    candidate["score"],
-                    json.dumps({
-                        **candidate.get("payload", {}),
-                        "_match_evidence": candidate.get("match_evidence", {}),
-                    }, ensure_ascii=False),
-                    now,
-                ),
-            )
-        connection.execute(
-            """
-            UPDATE media_items
-            SET tmdb_status = ?, last_tmdb_error = ?, updated_at = ?
-            WHERE id = ? AND (tmdb_status != 'matched' OR tmdb_status IS NULL OR ? = 'matched')
-            """,
-            (status, error, now, media_id, status),
+        # Claim the row before deleting any evidence, in the same transaction.
+        updated = connection.execute(
+            """UPDATE media_items SET tmdb_status=?, last_tmdb_error=?, updated_at=?
+               WHERE id=? AND (?='matched' OR (tmdb_status!='matched' AND tmdb_id IS NULL))""" + guard,
+            (status, error, now, media_id, status, *args),
         )
+        if not updated.rowcount:
+            return False
+        connection.execute("DELETE FROM tmdb_candidates WHERE media_id = ?", (media_id,))
+        _insert_candidates(connection, media_id, candidates, now)
+        if imdb_evidence is not None or (expected is not None and status == "review"):
+            _write_imdb_lookup(connection, media_id, imdb_evidence)
         if status == "review":
             # 候选已生成但尚未人工确认：用最优候选的海报做临时展示，
             # 正式关联后 link_tmdb 会用官方海报覆盖它。
@@ -1843,13 +1905,54 @@ def save_candidates(
                 """,
                 (media_id, media_id),
             )
+        return True
+
+
+def _preserve_merge_evidence(connection, keep_id, remove_id):
+    connection.execute("UPDATE media_merge_evidence SET media_id=? WHERE media_id=?", (keep_id, remove_id))
+    for original_id in (keep_id, remove_id):
+        identity = connection.execute(
+            "SELECT tmdb_id, tmdb_media_type, match_method, match_confidence FROM media_items WHERE id=?",
+            (original_id,),
+        ).fetchone()
+        candidates = connection.execute(
+            "SELECT * FROM tmdb_candidates WHERE media_id=? ORDER BY id", (original_id,),
+        ).fetchall()
+        lookup = connection.execute("SELECT * FROM imdb_lookups WHERE media_id=?", (original_id,)).fetchone()
+        snapshot = {"identity": dict(identity), "candidates": [dict(row) for row in candidates],
+                    "imdb_lookup": _dict(lookup)}
+        connection.execute(
+            "INSERT INTO media_merge_evidence(media_id, original_media_id, evidence_json, merged_at) VALUES (?,?,?,?)",
+            (keep_id, original_id, json.dumps(snapshot, ensure_ascii=False), utc_now()),
+        )
+    # Preserve non-conflicting evidence for current API consumers too.
+    connection.execute("UPDATE OR IGNORE tmdb_candidates SET media_id=? WHERE media_id=?", (keep_id, remove_id))
+    connection.execute("UPDATE OR IGNORE imdb_lookups SET media_id=? WHERE media_id=?", (keep_id, remove_id))
 
 
 def merge_media_items(
     keep_id: int,
     remove_id: int,
     connection: sqlite3.Connection,
+    *,
+    use_removed_match: bool = False,
 ) -> None:
+    if keep_id == remove_id:
+        return
+    _preserve_merge_evidence(connection, keep_id, remove_id)
+    if use_removed_match:
+        # The stable local ID and the authoritative match need not be on the
+        # same row. Copy the entire decision only after archiving both sides.
+        fields = """tmdb_id, tmdb_media_type, tmdb_status, tmdb_title, original_title,
+                    overview, poster_path, backdrop_path, release_date, vote_average,
+                    genres_json, origin_country_json, match_confidence, match_method,
+                    last_tmdb_error, media_type"""
+        connection.execute(
+            f"""UPDATE media_items SET ({fields}) = (SELECT {fields} FROM media_items WHERE id=?),
+                seasons_json=COALESCE((SELECT seasons_json FROM media_items WHERE id=?), seasons_json),
+                updated_at=? WHERE id=?""",
+            (remove_id, remove_id, utc_now(), keep_id),
+        )
     # 合并前先接住系列归属：否则「速度与激情(系列)」里的 11 部会因为合并掉重复条目
     # 只剩下一两部，系列视图凭空少掉作品。
     removed = connection.execute(
@@ -1861,7 +1964,7 @@ def merge_media_items(
             (int(removed["series_id"]), utc_now(), keep_id),
         )
     connection.execute(
-        "UPDATE OR IGNORE source_records SET media_id = ? WHERE media_id = ?",
+        "UPDATE source_records SET media_id = ? WHERE media_id = ?",
         (keep_id, remove_id),
     )
     connection.execute(
@@ -1889,7 +1992,6 @@ def merge_media_items(
             "UPDATE ingestion_events SET media_ids_json = ? WHERE id = ?",
             (json.dumps(rewritten, ensure_ascii=False), event["id"]),
         )
-    connection.execute("DELETE FROM source_records WHERE media_id = ?", (remove_id,))
     connection.execute("DELETE FROM tmdb_candidates WHERE media_id = ?", (remove_id,))
     connection.execute("DELETE FROM media_items WHERE id = ?", (remove_id,))
     refresh_metadata_flags(connection, {keep_id})
@@ -1923,17 +2025,24 @@ def link_tmdb(
     *,
     canonical_year: int | None = None,
     only_if_unmatched: bool = False,
-) -> int:
+    expected=None,
+    matched_candidates: Iterable[dict[str, Any]] = (),
+    imdb_evidence: dict[str, Any] | None = None,
+) -> int | None:
     if canonical_year is not None and (isinstance(canonical_year, bool) or not isinstance(canonical_year, int) or not 1870 <= canonical_year <= 2100):
         raise ValueError("无效的核验年份。")
     media_type = details["media_type"]
     tmdb_id = int(details["tmdb_id"])
+    only_if_unmatched = only_if_unmatched or method in {"auto", "message_evidence"}
+    guard, args = _identity_guard(expected)
     now = utc_now()
     with connect(db_path) as connection:
         cursor = connection.execute(
             """
             UPDATE media_items
             SET
+                seasons_json = CASE WHEN tmdb_id = ? AND tmdb_media_type = ? AND tmdb_media_type='tv'
+                                    THEN seasons_json END,
                 tmdb_id = ?, tmdb_media_type = ?, tmdb_status = 'matched',
                 tmdb_title = ?, original_title = ?, overview = ?, poster_path = ?,
                 backdrop_path = ?, release_date = ?, vote_average = ?, genres_json = ?,
@@ -1941,9 +2050,11 @@ def link_tmdb(
                 last_tmdb_error = NULL,
                 media_type = ?,
                 updated_at = ?
-            WHERE id = ? AND (? = 0 OR tmdb_id IS NULL)
-            """,
+            WHERE id = ? AND (? = 0 OR (tmdb_id IS NULL AND tmdb_status!='matched'
+                AND resource_kind='media' AND is_bundle=0 AND is_metadata=0))
+            """ + guard,
             (
+                tmdb_id, media_type,
                 tmdb_id,
                 media_type,
                 details.get("title"),
@@ -1960,16 +2071,16 @@ def link_tmdb(
                 media_type,
                 now,
                 media_id,
-                int(only_if_unmatched),
+                int(only_if_unmatched), *args,
             ),
         )
 
         if not cursor.rowcount:
-            return media_id
+            return None
 
         duplicate = connection.execute(
             """
-            SELECT id FROM media_items
+            SELECT id, match_method FROM media_items
             WHERE tmdb_id = ? AND tmdb_media_type = ? AND id != ?
             ORDER BY id
             LIMIT 1
@@ -1979,37 +2090,10 @@ def link_tmdb(
         if duplicate:
             other_id = int(duplicate["id"])
             keep_id, remove_id = (other_id, media_id) if other_id < media_id else (media_id, other_id)
-            if keep_id != media_id:
-                connection.execute(
-                    """
-                    UPDATE media_items SET
-                        tmdb_id = ?, tmdb_media_type = ?, tmdb_status = 'matched',
-                        tmdb_title = ?, original_title = ?, overview = ?, poster_path = ?,
-                        backdrop_path = ?, release_date = ?, vote_average = ?, genres_json = ?,
-                        origin_country_json = ?, match_confidence = ?, match_method = ?,
-                        last_tmdb_error = NULL, media_type = ?, updated_at = ?
-                    WHERE id = ?
-                    """,
-                    (
-                        tmdb_id,
-                        media_type,
-                        details.get("title"),
-                        details.get("original_title"),
-                        details.get("overview"),
-                        details.get("poster_path"),
-                        details.get("backdrop_path"),
-                        details.get("release_date"),
-                        details.get("vote_average"),
-                        json.dumps(details.get("genres", []), ensure_ascii=False),
-                        json.dumps(details.get("origin_country", []), ensure_ascii=False),
-                        confidence,
-                        method,
-                        media_type,
-                        now,
-                        keep_id,
-                    ),
-                )
-            merge_media_items(keep_id, remove_id, connection)
+            prefer_manual = (duplicate["match_method"] in {"manual", "manual_message"}
+                             and method not in {"manual", "manual_message"})
+            preferred_id = other_id if prefer_manual else media_id
+            merge_media_items(keep_id, remove_id, connection, use_removed_match=preferred_id == remove_id)
             media_id = keep_id
 
         if media_type == "tv":
@@ -2028,7 +2112,11 @@ def link_tmdb(
 
         if canonical_year is not None:
             connection.execute("UPDATE media_items SET year = ? WHERE id = ?", (canonical_year, media_id))
-        connection.execute("DELETE FROM tmdb_candidates WHERE media_id = ?", (media_id,))
+        if not duplicate:
+            connection.execute("DELETE FROM tmdb_candidates WHERE media_id = ?", (media_id,))
+        _insert_candidates(connection, media_id, matched_candidates, now)
+        if imdb_evidence is not None:
+            _write_imdb_lookup(connection, media_id, imdb_evidence)
         refresh_metadata_flags(connection, {media_id})
 
     return media_id
@@ -2039,7 +2127,7 @@ def unlink_tmdb(media_id: int, db_path: str | Path | None = None) -> None:
         connection.execute(
             """
             UPDATE media_items SET
-                tmdb_id = NULL, tmdb_media_type = NULL, tmdb_status = 'pending',
+                seasons_json = NULL, tmdb_id = NULL, tmdb_media_type = NULL, tmdb_status = 'pending',
                 tmdb_title = NULL, original_title = NULL, overview = NULL,
                 poster_path = NULL, backdrop_path = NULL, release_date = NULL,
                 vote_average = NULL, genres_json = NULL, origin_country_json = NULL,

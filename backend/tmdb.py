@@ -23,6 +23,7 @@ from .importers import (
 )
 from .recognition import Candidate as RecognitionCandidate, Recognizer as ReusableRecognizer, parse as parse_recognition
 from .collection_markers import COLLECTION_RE
+from .resource_metadata import without_share_secrets
 from .imdb import ImdbClient, ImdbError, IMDB_ID_RE, normalize_imdb_title
 from .message_evidence import resolve_message_candidate
 
@@ -37,7 +38,6 @@ from .repository import (
     link_tmdb,
     pending_media_ids,
     save_candidates,
-    save_imdb_lookup,
 )
 from .share115 import cleanup_cancelled_shares, inspect_resource
 from .schema import resolve_db_path
@@ -467,6 +467,9 @@ def collect_search_context(item: dict[str, Any]) -> SearchContext:
         if not label and (SEASON_EPISODE_RE.search(value) or SEASON_RE.search(value)):
             episodic = True
         remember_targets(value)
+        value = without_share_secrets(value)
+        if not value:
+            return
 
         # A library label is already a title: digits in "Cold War 1994" are not a release year.
         parsed_title, parsed_year = parse_title_year(value) if label else parse_release_title(value)
@@ -678,7 +681,7 @@ class TmdbClient:
     def manual_search(
         self, query: str, *, media_type: str = "multi", page: int = 1, include_adult: bool = False,
     ) -> dict[str, Any]:
-        query = query.strip()
+        query = without_share_secrets(query).strip()
         if not query or len(query) > 200:
             raise ValueError("请输入 1 至 200 个字符的 TMDB 搜索词。")
         if media_type not in {"multi", "movie", "tv"}:
@@ -751,8 +754,10 @@ class TmdbClient:
         legacy context builder cannot resolve, without weakening those checks.
         """
         source = next((s for s in item.get("sources") or [] if s.get("filename")), None)
-        filename = (source or {}).get("filename") or item.get("title") or ""
-        main_dir = item.get("title") or ""
+        main_dir = without_share_secrets(item.get("title"))
+        filename = without_share_secrets((source or {}).get("filename")) or main_dir
+        if not filename:
+            return []
         # Treat the library title as the stable directory context only when it
         # is not a generic placeholder; the filename remains the primary input.
         parsed = parse_recognition(filename, main_dir_name=main_dir)
@@ -1428,12 +1433,13 @@ def normalize_details(payload: dict[str, Any], media_type: str) -> dict[str, Any
 
 def ensure_tmdb_seasons(
     item: dict[str, Any], db_path: str | Path | None = None, client: "TmdbClient | None" = None,
+    *, force: bool = False,
 ) -> list[dict[str, int]] | None:
-    """返回 TMDB 季集基准；已匹配剧集缺失缓存时抓取一次并存库（查看详情时懒回填）。"""
+    """读取季集缓存，显式刷新时强制请求当前剧集。"""
     if item.get("tmdb_status") != "matched" or item.get("media_type") != "tv" or not item.get("tmdb_id"):
         return None
     raw = item.get("seasons_json")
-    if raw:
+    if raw and not force:
         try:
             seasons = json.loads(raw)
         except json.JSONDecodeError:
@@ -1450,10 +1456,14 @@ def ensure_tmdb_seasons(
     seasons = extract_tmdb_seasons(details)
     if seasons:
         with connect(db_path) as connection:
-            connection.execute(
-                "UPDATE media_items SET seasons_json = ? WHERE id = ?",
-                (json.dumps(seasons, ensure_ascii=False), item["id"]),
+            updated = connection.execute(
+                """UPDATE media_items SET seasons_json = ? WHERE id = ? AND tmdb_id = ?
+                   AND tmdb_status='matched' AND tmdb_media_type='tv' AND media_type='tv'
+                   AND seasons_json IS ?""",
+                (json.dumps(seasons, ensure_ascii=False), item["id"], item["tmdb_id"], raw),
             )
+            if not updated.rowcount:
+                return None
     return seasons
 
 
@@ -1528,6 +1538,11 @@ def _same_title_series_candidate(
     }
 
 
+def _stale_match(media_id: int, removed_sources: int = 0) -> dict[str, Any]:
+    return {"status": "skipped", "linked": False, "media_id": media_id,
+            "candidates": [], "removed_sources": removed_sources}
+
+
 def link_message_evidence(
     media_id: int,
     db_path: str | Path | None = None,
@@ -1572,8 +1587,10 @@ def link_message_evidence(
     details = normalize_details(chosen["payload"], chosen["media_type"])
     linked_id = link_tmdb(
         media_id, details, float(chosen.get("score") or 0.9), "message_evidence", db_path,
+        only_if_unmatched=True, expected=item, matched_candidates=candidates,
     )
-    save_candidates(linked_id, candidates, "matched", None, db_path)
+    if linked_id is None:
+        return _stale_match(media_id)
     return {
         "status": "matched",
         "linked": True,
@@ -1615,7 +1632,7 @@ def search_media(
     try:
         candidates = matching_candidates(tmdb.search(item))
     except TmdbError as exc:
-        save_candidates(media_id, [], "error", str(exc), db_path)
+        save_candidates(media_id, [], "error", str(exc), db_path, expected=item)
         raise
 
     imdb_evidence = None
@@ -1628,8 +1645,8 @@ def search_media(
         if sibling:
             candidates = [sibling]
     if not candidates:
-        save_candidates(media_id, [], "not_found", None, db_path)
-        save_imdb_lookup(media_id, imdb_evidence, db_path)
+        if not save_candidates(media_id, [], "not_found", None, db_path, expected=item, imdb_evidence=imdb_evidence):
+            return _stale_match(media_id, removed_sources)
         return {"status": "not_found", "linked": False, "candidates": [], "removed_sources": removed_sources}
 
     top = candidates[0]
@@ -1651,10 +1668,10 @@ def search_media(
         details = normalize_details(message_candidate["payload"], message_candidate["media_type"])
         linked_id = link_tmdb(
             media_id, details, float(message_candidate.get("score") or 0.9), "message_evidence", db_path,
-            only_if_unmatched=True,
+            only_if_unmatched=True, expected=item, matched_candidates=candidates, imdb_evidence=imdb_evidence,
         )
-        save_candidates(linked_id, candidates, "matched", None, db_path)
-        save_imdb_lookup(linked_id, imdb_evidence, db_path)
+        if linked_id is None:
+            return _stale_match(media_id, removed_sources)
         return {
             "status": "matched",
             "linked": True,
@@ -1678,9 +1695,10 @@ def search_media(
         linked_id = link_tmdb(
             media_id, details, top["score"], "auto", db_path,
             canonical_year=imdb_identity["year"] if imdb_identity else None,
-            only_if_unmatched=True,
+            only_if_unmatched=True, expected=item, imdb_evidence=imdb_evidence,
         )
-        save_imdb_lookup(linked_id, imdb_evidence, db_path)
+        if linked_id is None:
+            return _stale_match(media_id, removed_sources)
         return {
             "status": "matched",
             "linked": True,
@@ -1689,8 +1707,8 @@ def search_media(
             "removed_sources": removed_sources,
         }
 
-    save_candidates(media_id, candidates, "review", None, db_path)
-    save_imdb_lookup(media_id, imdb_evidence, db_path)
+    if not save_candidates(media_id, candidates, "review", None, db_path, expected=item, imdb_evidence=imdb_evidence):
+        return _stale_match(media_id, removed_sources)
     return {"status": "review", "linked": False, "candidates": candidates, "removed_sources": removed_sources}
 
 

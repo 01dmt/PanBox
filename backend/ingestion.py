@@ -19,8 +19,8 @@ from urllib.parse import urlsplit
 from .importers import detect_source_kind, iter_sources
 from .repository import import_content, save_candidates
 from .resource_metadata import clean_person_name, redact
-from .resource_pages import expand_resource_pages
-from .schema import connect, init_db, resolve_db_path
+from .resource_pages import PageProgress, expand_resource_pages, supported_page_urls
+from .schema import connect, ensure_initialized, resolve_db_path
 from .share115 import Share115Client, Share115Error
 from .share123 import Share123Client, Share123Error
 from .share_guangya import ShareGuangyaClient, ShareGuangyaError
@@ -35,7 +35,6 @@ class IngestionError(ValueError):
 logger = logging.getLogger(__name__)
 
 
-_INIT_LOCK = threading.Lock()
 _WORKER_LOCK = threading.Lock()
 _WORKERS: dict[str, "IngestionTaskQueue"] = {}
 _PROCESSING_LOCK = threading.Lock()
@@ -417,7 +416,7 @@ def _refresh_channel_avatar(ingestion_id: str, source: dict[str, str | None], db
     avatar_url = f"/api/channel-avatar/{username}" if cached_path else (cached["channel_avatar_url"] if cached else fetch_public_channel_avatar(username))
     if avatar_url:
         with connect(db_path) as db:
-            db.execute("UPDATE ingestion_events SET channel_avatar_url = ? WHERE channel_username = ?", (avatar_url, username))
+            db.execute("UPDATE ingestion_events SET channel_avatar_url = ? WHERE channel_username = ? AND channel_avatar_url IS NOT ?", (avatar_url, username, avatar_url))
 
 
 def receive(body: dict[str, Any], db_path=None, *, background: bool = True, auto_match: bool = True, resume_queued: bool = False) -> dict[str, Any]:
@@ -439,20 +438,16 @@ def receive(body: dict[str, Any], db_path=None, *, background: bool = True, auto
         raise IngestionError("原始消息不能超过 512 KB。")
     source = _source_info(body)
     service = source["service"] or "unknown"
-    # The API initializes the schema at startup, but receive() is also used
-    # directly by importers and tests. Serialize the idempotent setup because
-    # SQLite cannot change journal mode while another initializer is writing.
-    with _INIT_LOCK:
-        init_db(db_path)
     ingestion_id = _event_id()
     resumed = False
     with connect(db_path) as db:
+        ensure_initialized(db, db_path)
         cursor = db.execute(
             """INSERT INTO ingestion_events
-            (id,event_id,service,channel_id,channel_name,channel_username,message_id,message_url,published_at,raw_text,raw_json,status,received_at)
-            VALUES(?,?,?,?,?,?,?,?,?,?,?,'queued',?)
+            (id,event_id,service,channel_id,channel_name,channel_username,message_id,message_url,published_at,raw_text,raw_json,status,received_at,auto_match)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,'queued',?,?)
             ON CONFLICT(service, event_id) DO NOTHING""",
-            (ingestion_id, event_id, service, source["channel_id"], source["channel_name"], source["channel_username"], source["message_id"], source["message_url"], source["published_at"], text, json.dumps(body, ensure_ascii=False), _now()),
+            (ingestion_id, event_id, service, source["channel_id"], source["channel_name"], source["channel_username"], source["message_id"], source["message_url"], source["published_at"], text, json.dumps(body, ensure_ascii=False), _now(), int(auto_match)),
         )
         if cursor.rowcount == 0:
             existing = db.execute("SELECT id,status FROM ingestion_events WHERE service=? AND event_id=?", (service, event_id)).fetchone()
@@ -461,16 +456,18 @@ def receive(body: dict[str, Any], db_path=None, *, background: bool = True, auto
             if not existing:
                 raise sqlite3.IntegrityError("ingestion event was ignored but could not be read")
             ingestion_id = existing["id"]
+            if not auto_match:
+                db.execute("UPDATE ingestion_events SET auto_match=0 WHERE id=? AND status='queued'", (ingestion_id,))
             resumed = True
     if background:
         try:
             get_task_queue(db_path).submit(
                 process, ingestion_id, text, db_path,
-                auto_match=auto_match, task_key=f"event:{ingestion_id}"
+                auto_match=auto_match, _queued_only=True, task_key=f"event:{ingestion_id}"
             )
         except QueueFullError:
             with connect(db_path) as db:
-                db.execute("UPDATE ingestion_events SET status='queued', error=? WHERE id=?",
+                db.execute("UPDATE ingestion_events SET error=? WHERE id=? AND status='queued'",
                            ("后台入库队列已满，请稍后重试。", ingestion_id))
             raise
         return {"accepted": True, "id": ingestion_id, "event_id": event_id, "status": "queued", "duplicate": False}
@@ -484,6 +481,11 @@ def receive(body: dict[str, Any], db_path=None, *, background: bool = True, auto
         "status": str(row["status"]) if row else "queued",
         "duplicate": False,
     }
+
+
+def _retry_time(attempts: int, *, gate_blocked: bool = False) -> str:
+    delay = 3600 if gate_blocked else min(3600, 30 * (2 ** min(max(attempts - 1, 0), 7)))
+    return datetime.fromtimestamp(datetime.now(timezone.utc).timestamp() + delay, timezone.utc).isoformat(timespec="seconds")
 
 
 def _validation_error(exc: Exception) -> tuple[str, bool]:
@@ -519,22 +521,32 @@ def _validate_source(source) -> tuple[str, str | None, bool]:
         return ("invalid" if terminal else "pending"), reason, not getattr(exc, "gate_blocked", False)
 
 
-def _set_event_status(ingestion_id: str, status: str, media_ids: set[int], error: str | None, db_path=None) -> None:
-    with connect(db_path) as db:
-        db.execute(
-            "UPDATE ingestion_events SET status=?, media_ids_json=?, error=?, processed_at=? WHERE id=?",
-            (status, json.dumps(sorted(media_ids)), error, _now(), ingestion_id),
-        )
-
-
 def _finalize_event(ingestion_id: str, db_path=None) -> None:
+    # Keep the summary and the source IDs consistent with concurrent media merges.
     with connect(db_path) as db:
-        rows = db.execute("SELECT status, media_id, COALESCE(validation_error, error) AS reason FROM ingestion_links WHERE ingestion_id=? ORDER BY id", (ingestion_id,)).fetchall()
+        db.execute("BEGIN IMMEDIATE")
+        rows = db.execute("""SELECT status, media_id, COALESCE(validation_error, error) AS reason
+                             FROM ingestion_links WHERE ingestion_id=? ORDER BY id""", (ingestion_id,)).fetchall()
+        pages = db.execute("SELECT status, error FROM ingestion_pages WHERE ingestion_id=? AND status!='done'",
+                           (ingestion_id,)).fetchall()
+        status, media_ids, error = _event_outcome(rows, pages)
+        db.execute("UPDATE ingestion_events SET status=?, media_ids_json=?, error=?, processed_at=? WHERE id=?",
+                   (status, json.dumps(sorted(media_ids)), error, _now(), ingestion_id))
+
+
+def _event_outcome(rows, pages):
     media_ids = {int(row["media_id"]) for row in rows if row["media_id"] is not None}
     statuses = {row["status"] for row in rows}
-    if "pending_validation" in statuses or "validated" in statuses:
+    if any(page["status"] == "pending" for page in pages):
+        status = "pending_validation"
+        error = next(page["error"] for page in pages if page["status"] == "pending")
+    elif "pending_validation" in statuses or "validated" in statuses:
         status = "pending_validation"
         error = next((row["reason"] for row in rows if row["status"] == "pending_validation" and row["reason"]), None)
+    elif pages:
+        status, error = "failed", pages[0]["error"]
+    elif not rows:
+        status, error = "ignored", "未提取到支持的 115、123、光鸭或 ED2K 资源。"
     elif "error" in statuses:
         status = "failed"
         error = next((row["reason"] for row in rows if row["status"] == "error" and row["reason"]), "资源入库失败。")
@@ -544,7 +556,7 @@ def _finalize_event(ingestion_id: str, db_path=None) -> None:
     else:
         status = "failed"
         error = next((row["reason"] for row in rows if row["reason"]), "链接暂未通过校验。")
-    _set_event_status(ingestion_id, status, media_ids, error, db_path)
+    return status, media_ids, error
 
 
 def _validate_and_import(ingestion_id: str, text: str, sources, db_path=None, *, auto_match: bool = True, _lock_held: bool = False, trusted_keys=frozenset()) -> None:
@@ -591,8 +603,6 @@ def _run_validation_and_import(ingestion_id: str, text: str, sources, db_path=No
             )
 
     valid_sources = []
-    pending = []
-    invalid = []
     for source in sources:
         state, reason, count_attempt = ("valid", None, False) if source.source_key in trusted_keys else _validate_source(source)
         with connect(db_path) as db:
@@ -603,9 +613,8 @@ def _run_validation_and_import(ingestion_id: str, text: str, sources, db_path=No
                     (ingestion_id, source.source_key),
                 )
             elif state == "invalid":
-                invalid.append((source, reason or "链接无效或访问密码错误。"))
                 db.execute(
-                    "UPDATE ingestion_links SET status='invalid', validation_error=?, error=? WHERE ingestion_id=? AND source_key=?",
+                    "UPDATE ingestion_links SET status='invalid', next_retry_at=NULL, validation_error=?, error=? WHERE ingestion_id=? AND source_key=?",
                     (reason, reason, ingestion_id, source.source_key),
                 )
             else:
@@ -621,18 +630,11 @@ def _run_validation_and_import(ingestion_id: str, text: str, sources, db_path=No
                     # keep the record so a manual re-check can still revive it.
                     note = f"{reason}（连续 {attempts} 次校验未通过，已停止自动重试，请人工检查）"
                     db.execute(
-                        "UPDATE ingestion_links SET status='error', validation_attempts=?, validation_error=?, error=? WHERE ingestion_id=? AND source_key=?",
+                        "UPDATE ingestion_links SET status='error', next_retry_at=NULL, validation_attempts=?, validation_error=?, error=? WHERE ingestion_id=? AND source_key=?",
                         (attempts, note, note, ingestion_id, source.source_key),
                     )
                     continue
-                pending.append((source, reason or "暂时无法确认链接状态。"))
-                if not count_attempt:
-                    # Access is locally restricted; back off slowly without
-                    # consuming the retry budget.
-                    delay = 3600
-                else:
-                    delay = min(3600, 30 * (2 ** min(max(attempts - 1, 0), 6)))
-                retry_at = datetime.fromtimestamp(datetime.now(timezone.utc).timestamp() + delay, timezone.utc).isoformat(timespec="seconds")
+                retry_at = _retry_time(attempts, gate_blocked=not count_attempt)
                 db.execute(
                     "UPDATE ingestion_links SET status='pending_validation', validation_attempts=?, next_retry_at=?, validation_error=?, error=? WHERE ingestion_id=? AND source_key=?",
                     (attempts, retry_at, reason, reason, ingestion_id, source.source_key),
@@ -649,7 +651,6 @@ def _run_validation_and_import(ingestion_id: str, text: str, sources, db_path=No
         )
         inserted_keys = set(result.get("inserted_source_keys") or ())
         duplicate_keys = set(result.get("duplicate_source_keys") or ())
-        error_keys = set(result.get("error_source_keys") or ())
         with connect(db_path) as db:
             for source in valid_sources:
                 row = db.execute(
@@ -676,29 +677,32 @@ def _run_validation_and_import(ingestion_id: str, text: str, sources, db_path=No
                     (status, media_id, source.source_key, "来源入库失败。" if status == "error" else None, ingestion_id, source.source_key),
                 )
 
-    # A retry may only contain the links that were pending; retain media IDs
-    # from sources that were already validated by an earlier attempt.
-    with connect(db_path) as db:
-        for row in db.execute("SELECT media_id FROM ingestion_links WHERE ingestion_id=? AND media_id IS NOT NULL", (ingestion_id,)):
-            media_ids.add(int(row["media_id"]))
+    _finish_import(ingestion_id, media_ids, auto_match, db_path)
 
+
+def _finish_import(ingestion_id, media_ids, auto_match, db_path):
+    # _finalize_event collects all prior IDs. Only new results need recognition.
     try:
         # Bare episode suffixes (「凡人修仙传173」) are common on this channel.
         # Normalize only the rows from this event, using the already matched
         # base title as context; this keeps future episodes out of the queue.
         from .retitle import normalize_episode_suffix_titles
 
-        normalize_episode_suffix_titles(apply=True, media_ids=media_ids, db_path=db_path)
+        if media_ids:
+            normalize_episode_suffix_titles(apply=True, media_ids=media_ids, db_path=db_path)
     except Exception:
         logger.exception("episode suffix normalization failed ingestion_id=%s", ingestion_id)
 
     _finalize_event(ingestion_id, db_path)
 
     if media_ids and auto_match:
-        _auto_match_media(media_ids, db_path)
+        try:
+            _auto_match_media(media_ids, db_path)
+        except Exception:
+            logger.warning("自动匹配未完成 ingestion_id=%s", ingestion_id)
 
 
-def process(ingestion_id: str, text: str, db_path=None, *, auto_match: bool = True, _queued_only: bool = False) -> None:
+def process(ingestion_id: str, text: str, db_path=None, *, auto_match: bool = True, _queued_only: bool = False, repair_orphans: bool = False) -> None:
     with _event_lock(ingestion_id, db_path) as acquired:
         if not acquired:
             return
@@ -707,33 +711,115 @@ def process(ingestion_id: str, text: str, db_path=None, *, auto_match: bool = Tr
                 row = db.execute("SELECT status FROM ingestion_events WHERE id=?", (ingestion_id,)).fetchone()
             if not row or row["status"] != "queued":
                 return
-        _process_owned(ingestion_id, text, db_path, auto_match=auto_match)
+        _process_owned(ingestion_id, text, db_path, auto_match=auto_match, repair_orphans=repair_orphans)
 
 
-def _process_owned(ingestion_id: str, text: str, db_path=None, *, auto_match: bool = True) -> None:
+def _expand_event_pages(ingestion_id, text, person_context, db_path):
+    pages = {}
+    with connect(db_path) as db:
+        for row in db.execute("""SELECT url, depth, status, section, attempts, next_retry_at, error
+                                 FROM ingestion_pages WHERE ingestion_id=? ORDER BY rowid""", (ingestion_id,)):
+            values = dict(row)
+            url = values.pop("url")
+            pages[url] = PageProgress(**values)
+    before = {url: vars(page).copy() for url, page in pages.items()}
+    expanded = expand_resource_pages(text, inherited_heading=person_context, progress=pages)
+    changed = [(ingestion_id, url, page.depth, page.status, page.section, page.attempts, page.next_retry_at, page.error)
+               for url, page in pages.items() if before.get(url) != vars(page)]
+    if changed:
+        # A crash between expanding a page and registering its links must
+        # replay the saved source lines, even if no page is due any more.
+        with connect(db_path) as db:
+            db.executemany("""
+                INSERT INTO ingestion_pages(ingestion_id,url,depth,status,section,attempts,next_retry_at,error)
+                VALUES (?,?,?,?,?,?,?,?)
+                ON CONFLICT(ingestion_id,url) DO UPDATE SET
+                    status=excluded.status,section=excluded.section,attempts=excluded.attempts,
+                    next_retry_at=excluded.next_retry_at,error=excluded.error""", changed)
+            db.execute("UPDATE ingestion_events SET status='queued' WHERE id=?", (ingestion_id,))
+    return expanded
+
+
+def _process_owned(ingestion_id: str, text: str, db_path=None, *, auto_match: bool = True, repair_orphans=False) -> None:
     try:
         with connect(db_path) as db:
-            event_source_row = db.execute(
-                "SELECT service, channel_id, channel_name, channel_username, message_id, message_url, published_at FROM ingestion_events WHERE id = ?",
+            row = db.execute(
+                """SELECT service, channel_id, channel_name, channel_username, message_id, message_url,
+                          published_at, auto_match, raw_text, status, media_ids_json FROM ingestion_events WHERE id=?""",
                 (ingestion_id,),
             ).fetchone()
-        event_source = dict(event_source_row) if event_source_row else {}
+            if not row:
+                return
+            links = {r["source_key"]: r for r in db.execute(
+                "SELECT source_key,status,next_retry_at,validation_attempts,media_id FROM ingestion_links WHERE ingestion_id=?",
+                (ingestion_id,),
+            )}
+        event_source = dict(row)
+        # Older interrupted Telegram exports sometimes contain only a placeholder.
+        # Once links exist, the original message is authoritative.
+        if links:
+            text = row["raw_text"]
         person_context = _lsp115_person_context(text, event_source)
-        expanded_text = expand_resource_pages(text, inherited_heading=person_context)
-        kind = detect_source_kind(expanded_text)
-        sources = list(iter_sources(expanded_text, kind, person_context=person_context, **_channel_parse_kwargs(event_source)))
-        if not sources:
+        if repair_orphans and row["status"] == "ignored":
             with connect(db_path) as db:
-                db.execute("UPDATE ingestion_events SET status='ignored', error=?, processed_at=? WHERE id=?", ("未提取到支持的 115、123、光鸭或 ED2K 资源。", _now(), ingestion_id))
-            return
-        _validate_and_import(ingestion_id, expanded_text, sources, db_path, auto_match=auto_match, _lock_held=True)
-        # Do this after the import transaction is committed. A webhook should
-        # acknowledge and retain its resources even if TMDB is unavailable;
-        # successful matches are linked automatically by search_media.
-        _refresh_channel_avatar(ingestion_id, event_source, db_path)
+                db.execute("""UPDATE ingestion_pages SET status='pending', attempts=0
+                              WHERE ingestion_id=? AND status='done' AND section=''""", (ingestion_id,))
+        expanded = _expand_event_pages(ingestion_id, text, person_context, db_path)
+        now = _now()
+        due = {key for key, link in links.items()
+               if link["status"] in {"validated", "pending_validation", "extracted"}
+               and (not link["next_retry_at"] or link["next_retry_at"] <= now)}
+        if repair_orphans:
+            due.update(key for key, link in links.items()
+                       if link["status"] in {"inserted", "duplicate"} and link["media_id"] is None)
+        sources = {}
+        for source in iter_sources(expanded, detect_source_kind(expanded), person_context=person_context,
+                                   **_channel_parse_kwargs(event_source)):
+            if source.source_key not in links or source.source_key in due:
+                sources.setdefault(source.source_key, source)
+        missing = due - sources.keys()
+        if missing:
+            with connect(db_path) as db:
+                for key in missing:
+                    link = links[key]
+                    attempts = int(link["validation_attempts"] or 0) + 1
+                    status = "validated" if link["status"] == "validated" else "pending_validation"
+                    if attempts >= VALIDATION_MAX_ATTEMPTS:
+                        status = "error"
+                    reason = "无法从原始消息重新提取链接，请检查资源页或解析规则。"
+                    db.execute("""UPDATE ingestion_links SET status=?, validation_attempts=?, next_retry_at=?,
+                                  validation_error=?, error=? WHERE ingestion_id=? AND source_key=?""",
+                               (status, attempts, _retry_time(attempts) if status != "error" else None,
+                                reason, reason, ingestion_id, key))
+        auto_match = auto_match and bool(row["auto_match"])
+        if sources:
+            trusted = frozenset(key for key in due if links[key]["status"] == "validated")
+            _validate_and_import(ingestion_id, expanded, list(sources.values()), db_path,
+                                 auto_match=auto_match, _lock_held=True, trusted_keys=trusted)
+        else:
+            # A crash may leave committed links without the event summary or
+            # title normalization. Do not run matching for old, summarized IDs.
+            recovered = set()
+            if row["status"] in {"queued", "pending_validation"}:
+                recovered = {link["media_id"] for link in links.values()
+                             if link["status"] == "inserted" and link["media_id"] is not None}
+                if recovered:
+                    try:
+                        previous = json.loads(row["media_ids_json"] or "[]")
+                    except (TypeError, json.JSONDecodeError):
+                        previous = []
+                    if isinstance(previous, list):
+                        recovered.difference_update(x for x in previous if isinstance(x, int))
+            _finish_import(ingestion_id, recovered, auto_match, db_path)
     except Exception as exc:
         with connect(db_path) as db:
             db.execute("UPDATE ingestion_events SET status='failed', error=?, processed_at=? WHERE id=?", (_safe_persisted_error(exc, 500), _now(), ingestion_id))
+        return
+    if sources:
+        try:
+            _refresh_channel_avatar(ingestion_id, event_source, db_path)
+        except Exception as exc:
+            logger.warning("频道头像缓存失败 ingestion_id=%s error=%s", ingestion_id, type(exc).__name__)
 
 
 def _retry_event(ingestion_id: str, db_path=None) -> None:
@@ -741,32 +827,9 @@ def _retry_event(ingestion_id: str, db_path=None) -> None:
         if not acquired:
             return
         with connect(db_path) as db:
-            row = db.execute("SELECT id, raw_text, channel_name, channel_username, message_url FROM ingestion_events WHERE id=?", (ingestion_id,)).fetchone()
-            links = db.execute("SELECT source_key, status, validation_attempts FROM ingestion_links WHERE ingestion_id=? AND status IN ('pending_validation','validated') AND (next_retry_at IS NULL OR next_retry_at <= ?)", (ingestion_id, _now())).fetchall()
-        if not row or not links:
-            return
-        event_source = dict(row)
-        person_context = _lsp115_person_context(row["raw_text"], event_source)
-        expanded = expand_resource_pages(row["raw_text"], inherited_heading=person_context)
-        keys = {link["source_key"] for link in links}
-        sources = [source for source in iter_sources(expanded, detect_source_kind(expanded), person_context=person_context, **_channel_parse_kwargs(event_source)) if source.source_key in keys]
-        missing = keys - {source.source_key for source in sources}
-        if missing:
-            with connect(db_path) as db:
-                for link in links:
-                    if link["source_key"] not in missing:
-                        continue
-                    attempts = int(link["validation_attempts"] or 0) + 1
-                    status = "error" if attempts >= VALIDATION_MAX_ATTEMPTS else "pending_validation"
-                    delay = min(3600, 30 * (2 ** min(max(attempts - 1, 0), 6)))
-                    retry_at = datetime.fromtimestamp(datetime.now(timezone.utc).timestamp() + delay, timezone.utc).isoformat(timespec="seconds")
-                    reason = "无法从原始消息重新提取链接，请检查资源页或解析规则。"
-                    db.execute("UPDATE ingestion_links SET status=?, validation_attempts=?, next_retry_at=?, validation_error=?, error=? WHERE ingestion_id=? AND source_key=?", (status, attempts, retry_at if status != "error" else None, reason, reason, ingestion_id, link["source_key"]))
-        if sources:
-            trusted = frozenset(link["source_key"] for link in links if link["status"] == "validated")
-            _validate_and_import(ingestion_id, expanded, sources, db_path, _lock_held=True, trusted_keys=trusted)
-        elif missing:
-            _finalize_event(ingestion_id, db_path)
+            row = db.execute("SELECT raw_text FROM ingestion_events WHERE id=?", (ingestion_id,)).fetchone()
+        if row:
+            _process_owned(ingestion_id, row["raw_text"], db_path)
 
 
 def retry_pending_validations(limit: int = 100, db_path=None) -> dict[str, int]:
@@ -777,7 +840,23 @@ def retry_pending_validations(limit: int = 100, db_path=None) -> dict[str, int]:
         busy = [key[6:] for key in task_queue._task_keys if key.startswith("event:")]
     excluded = " AND e.id NOT IN (" + ",".join("?" for _ in busy) + ")" if busy else ""
     with connect(db_path) as db:
-        rows = db.execute("SELECT DISTINCT e.id FROM ingestion_events e JOIN ingestion_links l ON l.ingestion_id=e.id WHERE l.status IN ('pending_validation','validated') AND (l.next_retry_at IS NULL OR l.next_retry_at <= ?)" + excluded + " ORDER BY e.received_at LIMIT ?", (_now(), *busy, bounded)).fetchall()
+        # Recover a pending event even if the process exited after committing
+        # its last link result but before refreshing the event summary.
+        now = _now()
+        rows = db.execute("""
+            SELECT e.id FROM ingestion_events e JOIN (
+                SELECT ingestion_id FROM ingestion_links WHERE status IN ('pending_validation','validated')
+                    AND (next_retry_at IS NULL OR next_retry_at <= ?)
+                UNION
+                SELECT ingestion_id FROM ingestion_pages WHERE status='pending'
+                    AND (next_retry_at IS NULL OR next_retry_at <= ?)
+                UNION
+                SELECT id FROM ingestion_events p WHERE status='pending_validation'
+                    AND NOT EXISTS (SELECT 1 FROM ingestion_links l WHERE l.ingestion_id=p.id
+                                    AND l.status IN ('pending_validation','validated'))
+                    AND NOT EXISTS (SELECT 1 FROM ingestion_pages g WHERE g.ingestion_id=p.id AND g.status='pending')
+            ) due ON due.ingestion_id=e.id WHERE 1=1""" + excluded + " ORDER BY e.received_at LIMIT ?",
+            (now, now, *busy, bounded)).fetchall()
     queued = 0
     for row in rows:
         try:
@@ -833,13 +912,23 @@ def known_channel_username(username: str, db_path=None) -> bool:
     return bool(row)
 
 
+def _retryable_pages(db, ingestion_id, event):
+    states = {row[0] for row in db.execute("SELECT status FROM ingestion_pages WHERE ingestion_id=?", (ingestion_id,))}
+    if states:
+        return bool(states & {"pending", "error"})
+    # Pre-migration page timeouts were recorded as ignored, without links.
+    return event["status"] in {"ignored", "failed"} and bool(supported_page_urls(event["raw_text"]))
+
+
 def get_event(ingestion_id: str, db_path=None) -> dict[str, Any] | None:
     with connect(db_path) as db:
         event = db.execute("SELECT * FROM ingestion_events WHERE id=?", (ingestion_id,)).fetchone()
         if not event:
             return None
         links = db.execute("SELECT * FROM ingestion_links WHERE ingestion_id=? ORDER BY id", (ingestion_id,)).fetchall()
+        retryable_pages = _retryable_pages(db, ingestion_id, event)
     result = dict(event)
+    result["retryable_pages"] = retryable_pages
     result["raw_json"] = json.loads(result["raw_json"]) if result.get("raw_json") else None
     result["media_ids"] = json.loads(result.pop("media_ids_json") or "[]")
     result["links"] = [dict(link) for link in links]
@@ -869,7 +958,7 @@ def reprocess_ignored(limit: int = 100, db_path=None) -> dict[str, int]:
         try:
             admitted = get_task_queue(db_path).submit(
                 process, row["id"], row["raw_text"], db_path,
-                task_key=f"event:{row['id']}"
+                repair_orphans=True, task_key=f"event:{row['id']}"
             )
             queued += int(admitted)
         except QueueFullError:
@@ -909,42 +998,28 @@ def retry_ingestion_event(ingestion_id: str, db_path=None) -> dict[str, Any]:
     ``invalid``/``error`` links get a fresh validation budget because an
     explicit retry is a human decision to try again.
     """
-    with connect(db_path) as db:
-        row = db.execute(
-            "SELECT raw_text, channel_name, channel_username, message_url FROM ingestion_events WHERE id=?",
-            (ingestion_id,),
-        ).fetchone()
-        if not row:
-            raise ValueError("入库记录不存在。")
-        placeholders = ",".join("?" * len(RETRYABLE_LINK_STATUSES))
-        target_keys = {
-            item["source_key"] for item in db.execute(
-                f"SELECT source_key FROM ingestion_links WHERE ingestion_id=? AND status IN ({placeholders})",
-                (ingestion_id, *RETRYABLE_LINK_STATUSES),
-            ).fetchall()
-        }
-        if target_keys:
-            db.execute(
+    with _event_lock(ingestion_id, db_path) as acquired:
+        if not acquired:
+            return {"queued": 0}
+        with connect(db_path) as db:
+            row = db.execute("SELECT raw_text,status FROM ingestion_events WHERE id=?", (ingestion_id,)).fetchone()
+            if not row:
+                raise ValueError("入库记录不存在。")
+            placeholders = ",".join("?" * len(RETRYABLE_LINK_STATUSES))
+            links = db.execute(
                 f"UPDATE ingestion_links SET status='pending_validation', validation_attempts=0,"
                 f" next_retry_at=NULL, validation_error=NULL, error=NULL"
                 f" WHERE ingestion_id=? AND status IN ({placeholders})",
                 (ingestion_id, *RETRYABLE_LINK_STATUSES),
-            )
-    if not target_keys:
-        return {"queued": 0}
-    person_context = _lsp115_person_context(row["raw_text"], dict(row))
-    expanded = expand_resource_pages(row["raw_text"], inherited_heading=person_context)
-    sources = [
-        source for source in iter_sources(expanded, detect_source_kind(expanded), person_context=person_context, **_channel_parse_kwargs(dict(row)))
-        if source.source_key in target_keys
-    ]
-    admitted = 0
-    if sources:
-        admitted = int(get_task_queue(db_path).submit(
-            _validate_and_import, ingestion_id, expanded, sources, db_path,
-            task_key=f"event:{ingestion_id}"
-        ))
-    return {"queued": admitted}
+            ).rowcount
+            if _retryable_pages(db, ingestion_id, row):
+                db.execute("""UPDATE ingestion_pages SET status='pending', attempts=0, next_retry_at=NULL, error=NULL
+                              WHERE ingestion_id=? AND status IN ('error','pending')""", (ingestion_id,))
+            elif not links:
+                return {"queued": 0}
+            db.execute("UPDATE ingestion_events SET status='queued', error=NULL WHERE id=?", (ingestion_id,))
+    admitted = get_task_queue(db_path).submit(_retry_event, ingestion_id, db_path, task_key=f"event:{ingestion_id}")
+    return {"queued": int(admitted)}
 
 
 def retry_failed_ingestions(limit: int = 100, db_path=None) -> dict[str, int]:

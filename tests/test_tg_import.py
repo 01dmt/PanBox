@@ -116,6 +116,31 @@ class TgImportTests(unittest.TestCase):
         fallback = resolve_channel_identity(channel_username="otherchannel", db_path=self.db_path)
         self.assertEqual(fallback["channel_id"], "otherchannel")
 
+    def test_explicit_channel_cannot_inherit_an_unrelated_display_name_or_username(self):
+        from backend.tg_import import clear_interrupted_events
+        for message, status in (("1", "imported"), ("2", "queued")):
+            seed_event(self.db_path, event_id=f"telegram:10:{message}:v1", channel_id="10",
+                       channel_username="Example", message_id=message, status=status)
+        resolved = resolve_channel_identity(channel_username="NewChannel", channel_name="115网盘资源分享频道",
+                                            db_path=self.db_path)
+        self.assertEqual((resolved["channel_id"], resolved["channel_username"]), ("NewChannel", "NewChannel"))
+        for username, channel_id, expected in (("Example", "11", set()), ("Renamed", "10", {"1"})):
+            kwargs = dict(channel_username=username, channel_id=channel_id, db_path=self.db_path)
+            self.assertEqual(existing_message_ids(**kwargs), expected)
+            self.assertEqual(clear_interrupted_events(**kwargs), len(expected))
+        seed_event(self.db_path, event_id="telegram:11:3:v1", channel_id="11",
+                   channel_username="Another", message_id="3")
+        self.assertIsNone(resolve_channel_identity(channel_name="115网盘资源分享频道", db_path=self.db_path)["channel_id"])
+
+    def test_reused_username_requires_explicit_id(self):
+        for channel_id in ("10", "11"):
+            seed_event(self.db_path, event_id=f"telegram:{channel_id}:1:v1", channel_id=channel_id,
+                       channel_username="Example", message_id="1")
+        with self.assertRaisesRegex(ValueError, "--channel-id"):
+            resolve_channel_identity(channel_username="Example", db_path=self.db_path)
+        self.assertEqual(resolve_channel_identity(channel_username="Example", channel_id="11",
+                                                  db_path=self.db_path)["channel_id"], "11")
+
     def test_resolve_channel_identity_falls_back_to_channel_name(self) -> None:
         seed_event(
             self.db_path,

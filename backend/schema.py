@@ -4,6 +4,8 @@ import os
 import json
 import re
 import sqlite3
+import threading
+from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -99,6 +101,7 @@ CREATE TABLE IF NOT EXISTS ingestion_events (
     published_at TEXT,
     raw_text TEXT NOT NULL,
     raw_json TEXT,
+    auto_match INTEGER NOT NULL DEFAULT 1,
     status TEXT NOT NULL DEFAULT 'queued',
     error TEXT,
     media_ids_json TEXT NOT NULL DEFAULT '[]',
@@ -110,6 +113,19 @@ CREATE INDEX IF NOT EXISTS idx_ingestion_status ON ingestion_events(status, rece
 -- 仪表盘的最近入库、每日趋势和频道贡献按 received_at 取数；没有这个索引时每次都要
 -- 全表扫描加临时排序，事件表长到几十 MB 后这段开销和来源汇总叠加在一起。
 CREATE INDEX IF NOT EXISTS idx_ingestion_received ON ingestion_events(received_at DESC);
+
+CREATE TABLE IF NOT EXISTS ingestion_pages (
+    ingestion_id TEXT NOT NULL REFERENCES ingestion_events(id) ON DELETE CASCADE,
+    url TEXT NOT NULL,
+    depth INTEGER NOT NULL,
+    status TEXT NOT NULL,
+    section TEXT NOT NULL DEFAULT '',
+    attempts INTEGER NOT NULL DEFAULT 0,
+    next_retry_at TEXT,
+    error TEXT,
+    PRIMARY KEY(ingestion_id, url)
+);
+CREATE INDEX IF NOT EXISTS idx_ingestion_pages_due ON ingestion_pages(status, next_retry_at);
 
 CREATE TABLE IF NOT EXISTS ingestion_links (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -185,6 +201,17 @@ CREATE TABLE IF NOT EXISTS tmdb_candidates (
 
 CREATE INDEX IF NOT EXISTS idx_candidates_media ON tmdb_candidates(media_id, score DESC);
 
+-- Keep original evidence even when two rows share a candidate or both
+-- have an IMDb lookup (the active tables allow only one of each).
+CREATE TABLE IF NOT EXISTS media_merge_evidence (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    media_id INTEGER NOT NULL REFERENCES media_items(id) ON DELETE CASCADE,
+    original_media_id INTEGER NOT NULL,
+    evidence_json TEXT NOT NULL,
+    merged_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_merge_evidence_media ON media_merge_evidence(media_id);
+
 CREATE TABLE IF NOT EXISTS imdb_lookups (
     media_id INTEGER PRIMARY KEY REFERENCES media_items(id) ON DELETE CASCADE,
     evidence_json TEXT NOT NULL,
@@ -222,7 +249,7 @@ def _migrate_resource_headings(connection: sqlite3.Connection) -> None:
     sources_by_media = {}
     for row in connection.execute("""
         SELECT s.id, s.media_id, s.resource_class, s.raw_label, s.metadata_json,
-               m.media_type, m.resource_kind AS media_kind
+               m.media_type, m.resource_kind AS media_kind, m.tmdb_id, m.tmdb_status
         FROM source_records s JOIN media_items m ON m.id=s.media_id
     """).fetchall():
         kind = source_resource_kind(row["metadata_json"])
@@ -243,6 +270,9 @@ def _migrate_resource_headings(connection: sqlite3.Connection) -> None:
         expected = next((kind for kind in ("person", "series") if kind in kinds), None)
         if expected is None and any(misleading for _, _, misleading in sources):
             expected = "media"
+        identity = sources[0][0]
+        if expected in {"person", "series"} and (identity["tmdb_id"] is not None or identity["tmdb_status"] == "matched"):
+            continue
         if expected and current != expected:
             connection.execute("UPDATE media_items SET resource_kind=? WHERE id=?", (expected, media_id))
     connection.execute("INSERT INTO schema_migrations(name) VALUES (?)", (migration,))
@@ -252,12 +282,12 @@ def _merge_duplicate_person_entries(connection: sqlite3.Connection) -> None:
     """把清洗标题后同名的重复人物条目合并成一条，来源挂到保留条目上。"""
     groups = connection.execute(
         """SELECT normalized_title FROM media_items
-           WHERE resource_kind='person' AND normalized_title != ''
+           WHERE resource_kind='person' AND tmdb_status!='matched' AND tmdb_id IS NULL AND normalized_title != ''
            GROUP BY normalized_title HAVING COUNT(*) > 1"""
     ).fetchall()
     for group in groups:
         rows = connection.execute(
-            "SELECT * FROM media_items WHERE resource_kind='person' AND normalized_title=? ORDER BY id",
+            "SELECT * FROM media_items WHERE resource_kind='person' AND tmdb_status!='matched' AND tmdb_id IS NULL AND normalized_title=? ORDER BY id",
             (group["normalized_title"],),
         ).fetchall()
         keep = dict(rows[0])
@@ -401,7 +431,7 @@ def _migrate_person_entries(connection: sqlite3.Connection) -> None:
     migration = "person_entries_aggregation_v1"
     if connection.execute("SELECT 1 FROM schema_migrations WHERE name=?", (migration,)).fetchone():
         return
-    for row in connection.execute("SELECT id, title FROM media_items WHERE resource_kind='person'").fetchall():
+    for row in connection.execute("SELECT id, title FROM media_items WHERE resource_kind='person' AND tmdb_status!='matched'").fetchall():
         cleaned = clean_person_name(row["title"])
         normalized = normalize_title(cleaned) if cleaned else ""
         if normalized:
@@ -411,9 +441,22 @@ def _migrate_person_entries(connection: sqlite3.Connection) -> None:
             )
         else:
             connection.execute("UPDATE media_items SET year=NULL WHERE id=?", (row["id"],))
-    connection.execute("UPDATE source_records SET parsed_year=NULL WHERE resource_class='person'")
+    connection.execute(
+        """UPDATE source_records SET parsed_year=NULL WHERE resource_class='person'
+           AND media_id IN (SELECT id FROM media_items WHERE tmdb_id IS NULL AND tmdb_status!='matched')"""
+    )
     _merge_duplicate_person_entries(connection)
     connection.execute("INSERT INTO schema_migrations(name) VALUES (?)", (migration,))
+
+
+def _has_confirmed_media(connection, rows, links):
+    ids = {row["media_id"] for row in (*rows, *links) if row["media_id"] is not None}
+    if not ids:
+        return False
+    return connection.execute(
+        "SELECT 1 FROM media_items WHERE (tmdb_id IS NOT NULL OR tmdb_status='matched') "
+        "AND id IN (%s) LIMIT 1" % ",".join("?" * len(ids)), tuple(ids),
+    ).fetchone() is not None
 
 
 def _migrate_person_message_attribution(connection: sqlite3.Connection) -> None:
@@ -437,7 +480,7 @@ def _migrate_person_message_attribution(connection: sqlite3.Connection) -> None:
 
     now = datetime.now(timezone.utc).isoformat(timespec="seconds")
     # 人物条目本身不承载作品年份，媒体类型统一为 unknown。
-    connection.execute("UPDATE media_items SET media_type='unknown', year=NULL WHERE resource_kind='person'")
+    connection.execute("UPDATE media_items SET media_type='unknown', year=NULL WHERE resource_kind='person' AND tmdb_status!='matched'")
     events = connection.execute(
         """SELECT id, service, channel_username, channel_name, message_url, raw_text
            FROM ingestion_events
@@ -469,11 +512,11 @@ def _migrate_person_message_attribution(connection: sqlite3.Connection) -> None:
             % ",".join("?" * len(link_keys)),
             link_keys,
         ).fetchall()
-        if not rows:
+        if not rows or _has_confirmed_media(connection, rows, links):
             continue
 
         person = connection.execute(
-            "SELECT id FROM media_items WHERE resource_kind='person' AND normalized_title=? ORDER BY id LIMIT 1",
+            "SELECT id FROM media_items WHERE resource_kind='person' AND tmdb_status!='matched' AND tmdb_id IS NULL AND normalized_title=? ORDER BY id LIMIT 1",
             (normalized,),
         ).fetchone()
         person_id = int(person["id"]) if person else None
@@ -606,28 +649,17 @@ def _migrate_person_message_attribution_v2(connection: sqlite3.Connection) -> No
             % placeholders,
             link_keys,
         ).fetchall()
-        if not rows:
+        if not rows or _has_confirmed_media(connection, rows, links):
             continue
 
         person = connection.execute(
-            "SELECT id FROM media_items WHERE resource_kind='person' AND normalized_title=? ORDER BY id LIMIT 1",
+            "SELECT id FROM media_items WHERE resource_kind='person' AND tmdb_status!='matched' AND tmdb_id IS NULL AND normalized_title=? ORDER BY id LIMIT 1",
             (normalized,),
         ).fetchone()
         person_id = int(person["id"]) if person else None
         old_media_ids = {int(row["media_id"]) for row in rows}
         if person_id is not None:
             old_media_ids.add(person_id)
-        # Never move files away from a confirmed TMDB identity. If a profile
-        # shares files with a matched work, leave that work alone.
-        other_media_ids = old_media_ids - ({person_id} if person_id is not None else set())
-        if other_media_ids:
-            identities = connection.execute(
-                "SELECT id, tmdb_id, tmdb_status FROM media_items WHERE id IN (%s)"
-                % ",".join("?" * len(other_media_ids)),
-                list(other_media_ids),
-            ).fetchall()
-            if any(row["tmdb_id"] is not None or row["tmdb_status"] == "matched" for row in identities):
-                continue
         if person_id is None:
             if len(old_media_ids) == 1:
                 candidate_id = next(iter(old_media_ids))
@@ -732,13 +764,13 @@ def _migrate_person_tmdb_state(connection: sqlite3.Connection) -> None:
            tmdb_title=NULL, original_title=NULL, overview=NULL, poster_path=NULL, backdrop_path=NULL,
            release_date=NULL, vote_average=NULL, genres_json=NULL, origin_country_json=NULL,
            match_confidence=NULL, match_method=NULL, last_tmdb_error=NULL, seasons_json=NULL
-           WHERE resource_kind='person'"""
+           WHERE resource_kind='person' AND tmdb_status!='matched'"""
     )
     connection.execute(
-        "DELETE FROM tmdb_candidates WHERE media_id IN (SELECT id FROM media_items WHERE resource_kind='person')"
+        "DELETE FROM tmdb_candidates WHERE media_id IN (SELECT id FROM media_items WHERE resource_kind='person' AND tmdb_status!='matched')"
     )
     connection.execute(
-        "DELETE FROM imdb_lookups WHERE media_id IN (SELECT id FROM media_items WHERE resource_kind='person')"
+        "DELETE FROM imdb_lookups WHERE media_id IN (SELECT id FROM media_items WHERE resource_kind='person' AND tmdb_status!='matched')"
     )
     connection.execute("INSERT INTO schema_migrations(name) VALUES (?)", (migration,))
 
@@ -880,10 +912,13 @@ def _ensure_search_index(connection):
     source_columns = {row["name"] for row in connection.execute("PRAGMA table_info(source_records)")}
     if "search_text" not in source_columns:
         connection.execute("ALTER TABLE source_records ADD COLUMN search_text TEXT NOT NULL DEFAULT ''")
+    marker = "source_metadata_search_v1"
+    if not connection.execute("SELECT 1 FROM schema_migrations WHERE name=?", (marker,)).fetchone():
         connection.execute("""UPDATE source_records SET search_text = COALESCE((
             SELECT group_concat(j.value, ' ') FROM json_tree(
                 CASE WHEN json_valid(metadata_json) THEN metadata_json ELSE '{}' END
-            ) j WHERE j.type='text'), '')""")
+            ) j WHERE j.type='text'), '') WHERE search_text='' AND metadata_json NOT IN ('{}','')""")
+        connection.execute("INSERT INTO schema_migrations(name) VALUES (?)", (marker,))
     exists = connection.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='search_texts'"
     ).fetchone()
@@ -1023,7 +1058,7 @@ def _rebuild_source_records(connection: sqlite3.Connection) -> None:
     connection.execute("SAVEPOINT source_records_rebuild_v2")
     try:
         connection.execute("DROP TABLE IF EXISTS source_records_v2")
-        connection.executescript("""
+        connection.execute("""
             CREATE TABLE source_records_v2 (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 media_id INTEGER NOT NULL REFERENCES media_items(id) ON DELETE CASCADE,
@@ -1063,31 +1098,57 @@ def _rebuild_source_records(connection: sqlite3.Connection) -> None:
         )
         connection.execute("DROP TABLE source_records")
         connection.execute("ALTER TABLE source_records_v2 RENAME TO source_records")
+        # executescript would implicitly commit and invalidate the savepoint.
+        connection.execute("CREATE INDEX IF NOT EXISTS idx_sources_media ON source_records(media_id)")
+        connection.execute("CREATE INDEX IF NOT EXISTS idx_sources_type ON source_records(source_type)")
+        connection.execute("CREATE INDEX IF NOT EXISTS idx_sources_provider ON source_records(provider)")
+        connection.execute("CREATE INDEX IF NOT EXISTS idx_sources_episode ON source_records(media_id, season, episode)")
+        connection.execute("CREATE INDEX IF NOT EXISTS idx_sources_resource_class ON source_records(resource_class)")
+        connection.execute("CREATE INDEX IF NOT EXISTS idx_sources_availability ON source_records(availability_status)")
+        connection.execute("CREATE INDEX IF NOT EXISTS idx_sources_stats ON source_records(source_type, provider, created_at, file_size)")
+        connection.execute("INSERT INTO schema_migrations(name) VALUES (?)", (marker,))
         connection.execute("RELEASE SAVEPOINT source_records_rebuild_v2")
     except Exception:
         connection.execute("ROLLBACK TO SAVEPOINT source_records_rebuild_v2")
         connection.execute("RELEASE SAVEPOINT source_records_rebuild_v2")
         raise
 
-    # Rebuilding a table removes its indexes and all source-record triggers.
-    # _ensure_search_index recreates the FTS mapping triggers below; these
-    # indexes are recreated here before any post-migration backfill runs.
-    connection.executescript("""
-        CREATE INDEX IF NOT EXISTS idx_sources_media ON source_records(media_id);
-        CREATE INDEX IF NOT EXISTS idx_sources_type ON source_records(source_type);
-        CREATE INDEX IF NOT EXISTS idx_sources_provider ON source_records(provider);
-        CREATE INDEX IF NOT EXISTS idx_sources_episode ON source_records(media_id, season, episode);
-        CREATE INDEX IF NOT EXISTS idx_sources_resource_class ON source_records(resource_class);
-        CREATE INDEX IF NOT EXISTS idx_sources_availability ON source_records(availability_status);
-        CREATE INDEX IF NOT EXISTS idx_sources_stats ON source_records(source_type, provider, created_at, file_size);
-    """)
-    connection.execute("INSERT INTO schema_migrations(name) VALUES (?)", (marker,))
+
+def database_health(path: Path) -> dict[str, object]:
+    """Check the live database without creating a replacement if its mount disappears."""
+    details = {"quick_check": "unknown", "writable": False}
+    try:
+        with closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, timeout=1)) as db:
+            row = db.execute("PRAGMA quick_check(1)").fetchone()
+            details["quick_check"] = str(row[0] if row else "unknown")
+            db.execute("BEGIN IMMEDIATE")
+            if db.execute("SELECT 1 FROM schema_migrations WHERE name=?", (_SCHEMA_READY,)).fetchone():
+                # SQLite can fall back to a read-only file even with mode=rw.
+                # Compile and execute a write with no matching rows, then roll back.
+                db.execute("UPDATE media_items SET title=title WHERE 0")
+                db.rollback()
+                details["writable"] = True
+    except sqlite3.Error:
+        pass
+    return details
 
 
 def validate_database_integrity(db_path: str | os.PathLike[str] | None = None) -> dict[str, object]:
-    """Return a machine-readable integrity report for startup/CI verification."""
+    """Diagnose an existing database. Never run migrations or hide pending WAL changes."""
     path = resolve_db_path(db_path)
-    with connect(path) as connection:
+    if not path.is_file():
+        return {"ok": False, "database": str(path), "error": "数据库文件不存在或不可访问。"}
+    try:
+        return _read_integrity_report(path)
+    except sqlite3.Error as exc:
+        return {"ok": False, "database": str(path), "error": f"数据库检查失败（{type(exc).__name__}）。"}
+
+
+def _read_integrity_report(path: Path) -> dict[str, object]:
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=30)) as connection:
+        connection.execute("PRAGMA query_only = ON")
+        connection.execute("PRAGMA foreign_keys = ON")
+        connection.execute("BEGIN")
         integrity = [row[0] for row in connection.execute("PRAGMA integrity_check").fetchall()]
         foreign_keys = [tuple(row) for row in connection.execute("PRAGMA foreign_key_check").fetchall()]
         tables = {row[0] for row in connection.execute(
@@ -1102,18 +1163,19 @@ def validate_database_integrity(db_path: str | os.PathLike[str] | None = None) -
         columns = {row[1] for row in connection.execute("PRAGMA table_info(source_records)")}
         migrations = [row[0] for row in connection.execute(
             "SELECT name FROM schema_migrations ORDER BY name"
-        )]
+        )] if "schema_migrations" in tables else []
         required_tables = {
             "schema_migrations", "media_items", "source_records", "ingestion_events",
-            "ingestion_links", "search_texts", "source_text_map", "event_text_map",
+            "ingestion_links", "ingestion_pages", "search_texts", "source_text_map", "event_text_map",
             "search_text_fts",
         }
         required_indexes = {
             "idx_sources_media", "idx_sources_stats", "idx_ingestion_received",
-            "idx_ingestion_links_validation",
+            "idx_ingestion_links_validation", "idx_ingestion_pages_due",
         }
         required_triggers = {
             "source_text_map_ai", "source_text_map_au", "source_text_map_ad",
+            "source_search_text_ai", "source_search_text_au",
             "event_text_map_ai", "event_text_map_au", "event_text_map_ad",
         }
         missing = {
@@ -1121,6 +1183,7 @@ def validate_database_integrity(db_path: str | os.PathLike[str] | None = None) -
             "indexes": sorted(required_indexes - indexes),
             "triggers": sorted(required_triggers - triggers),
             "source_columns": sorted(set(SOURCE_RECORD_COLUMNS) - columns),
+            "migrations": sorted({_SCHEMA_READY, "source_metadata_search_v1", "source_season_end_v1"} - set(migrations)),
         }
         journal_mode = str(connection.execute("PRAGMA journal_mode").fetchone()[0]).lower()
         foreign_keys_enabled = int(connection.execute("PRAGMA foreign_keys").fetchone()[0]) == 1
@@ -1156,6 +1219,7 @@ def _add_legacy_columns_before_schema(connection: sqlite3.Connection) -> None:
         },
         "source_records": {
             "import_id": "INTEGER", "provider": "TEXT NOT NULL DEFAULT '115'", "season_end": "INTEGER",
+            "parsed_year": "INTEGER",
             "resource_class": "TEXT NOT NULL DEFAULT 'media'", "tags_json": "TEXT NOT NULL DEFAULT '[]'",
             "notes": "TEXT NOT NULL DEFAULT ''", "availability_status": "TEXT NOT NULL DEFAULT 'unknown'",
             "last_checked_at": "TEXT", "last_check_error": "TEXT", "search_text": "TEXT NOT NULL DEFAULT ''",
@@ -1180,6 +1244,27 @@ def _add_legacy_columns_before_schema(connection: sqlite3.Connection) -> None:
         for name, definition in fields.items():
             if name not in columns:
                 connection.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
+
+
+_INIT_LOCK = threading.Lock()
+# Bump when a new migration is required by callers that bypass app startup.
+_SCHEMA_READY = "ingestion_recovery_v1"
+
+
+def ensure_initialized(connection: sqlite3.Connection, db_path=None) -> None:
+    """Direct import callers may open a new file without going through app startup."""
+    def ready():
+        try:
+            return connection.execute("SELECT 1 FROM schema_migrations WHERE name=?", (_SCHEMA_READY,)).fetchone()
+        except sqlite3.OperationalError as exc:
+            if "no such table" not in str(exc):
+                raise
+            return None
+
+    if not ready():
+        with _INIT_LOCK:
+            if not ready():
+                init_db(db_path)
 
 
 def init_db(db_path: str | os.PathLike[str] | None = None) -> Path:
@@ -1257,6 +1342,7 @@ def init_db(db_path: str | os.PathLike[str] | None = None) -> Path:
             ("channel_username", "TEXT"),
             ("message_url", "TEXT"),
             ("channel_avatar_url", "TEXT"),
+            ("auto_match", "INTEGER NOT NULL DEFAULT 1"),
         ):
             if name not in ingestion_columns:
                 connection.execute(f"ALTER TABLE ingestion_events ADD COLUMN {name} {definition}")
@@ -1291,9 +1377,16 @@ def init_db(db_path: str | os.PathLike[str] | None = None) -> Path:
             ON source_records(resource_class, availability_status, media_id, source_type, provider,
                               created_at, last_checked_at, file_size, tags_json, parsed_year, quality, source_key)
             WHERE resource_class='collection' OR resource_class='person'""")
+        connection.execute("""CREATE INDEX IF NOT EXISTS idx_tv_episode_title
+            ON media_items(trim(title, ' \t-–—|·')) WHERE media_type='tv'""")
+        connection.execute("""CREATE INDEX IF NOT EXISTS idx_channel_avatar
+            ON ingestion_events(channel_username, received_at DESC)""")
+        connection.execute("""CREATE INDEX IF NOT EXISTS idx_event_channels
+            ON ingestion_events(channel_name, id) WHERE channel_name IS NOT NULL""")
         _ensure_search_index(connection)
         _backfill_season_end(connection)
         _backfill_share_sizes(connection)
+        connection.execute("INSERT OR IGNORE INTO schema_migrations(name) VALUES (?)", (_SCHEMA_READY,))
     return path
 
 

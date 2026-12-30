@@ -249,7 +249,7 @@ class ResourceMaskingTests(ApiSecurityTestCase):
     def test_reveal_endpoint_is_admin_only_and_audited(self):
         missing = self.call("GET", "/api/resources/1/access")
         self.assertEqual(missing.status_code, 401, missing.text)
-        with self.assertLogs("backend.fastapi_app", level="INFO") as logs:
+        with self.assertLogs("panbox.audit", level="INFO") as logs:
             response = self.call("GET", "/api/resources/1/access", headers=admin_headers(TOKEN))
         self.assertEqual(response.status_code, 200, response.text)
         payload = response.json()
@@ -565,6 +565,35 @@ class SecurityHeaderTests(ApiSecurityTestCase):
 
 
 class HealthDetailTests(ApiSecurityTestCase):
+    def test_missing_database_fails_readiness_without_recreating_file(self):
+        self.database.rename(self.root / "detached.db")
+        self.assertTrue(self.call("GET", "/api/health/live").json()["ok"])
+        health = self.call("GET", "/api/health").json()
+        self.assertFalse(health["ok"])
+        self.assertFalse(health["database_detail"]["writable"])
+        self.assertFalse(self.database.exists())
+
+    def test_uninitialized_file_cannot_pass_readiness(self):
+        self.database.rename(self.root / "detached.db")
+        self.database.touch()
+        self.assertFalse(self.call("GET", "/api/health").json()["ok"])
+        self.assertEqual(self.database.stat().st_size, 0)
+
+    def test_readiness_detects_a_blocked_writer_and_recovers_without_mutations(self):
+        db = sqlite3.connect(self.database)
+        self.addCleanup(db.close)
+        version = db.execute("PRAGMA data_version").fetchone()
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            self.assertTrue(self.call("GET", "/api/health/live").json()["ok"])
+            health = self.call("GET", "/api/health").json()
+            self.assertFalse(health["ok"])
+            self.assertFalse(health["database_detail"]["writable"])
+        finally:
+            db.rollback()
+        self.assertTrue(self.call("GET", "/api/health").json()["ok"])
+        self.assertEqual(db.execute("PRAGMA data_version").fetchone(), version)
+
     def test_health_reports_database_and_queue_details(self):
         response = self.call("GET", "/api/health")
         self.assertEqual(response.status_code, 200, response.text)

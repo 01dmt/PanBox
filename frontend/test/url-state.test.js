@@ -1,12 +1,22 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  currentSearch,
   defaultMediaFilters,
   readMediaFilters,
   readResourceFilters,
   withMediaFilters,
   withResourceFilters,
 } from "../src/urlState.js";
+
+test("resource navigation uses the destination query without replaying a previous search", () => {
+  const media = { view: "movies", search: "old" };
+  assert.equal(currentSearch("resources", "", media), "");
+  assert.equal(currentSearch("resources", "deep-link", media), "deep-link");
+  const resources = { view: "resources", search: "first" };
+  assert.equal(currentSearch("resources", "first abc", resources), "first");
+  assert.equal(currentSearch("resources", "", resources), "");
+});
 
 test("media URL state accepts only supported page sizes and preserves non-filter params", () => {
   const params = new URLSearchParams("q=星&media=12&pageSize=25&page=0");

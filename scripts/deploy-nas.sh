@@ -13,6 +13,11 @@ NAS_HOST="${PANBOX_NAS_HOST:-codex-unraid}"
 APP_DIR="${PANBOX_APP_DIR:-/mnt/user/appdata/panbox}"
 ADMIN_NETWORKS="${PANBOX_ADMIN_NETWORKS:-127.0.0.1/32,::1/128,10.10.10.0/24}"
 
+if ! command -v python3 >/dev/null; then
+  echo "需要本机 python3 解析部署健康检查结果。" >&2
+  exit 1
+fi
+
 echo "==> 准备 NAS 目录 ${NAS_HOST}:${APP_DIR}"
 ssh "${NAS_HOST}" "mkdir -p '${APP_DIR}/app' '${APP_DIR}/data'"
 
@@ -56,12 +61,27 @@ ssh "${NAS_HOST}" "cd '${APP_DIR}' && docker build -t panbox:local '${APP_DIR}/a
 echo "==> 启动容器"
 ssh "${NAS_HOST}" "cd '${APP_DIR}' && docker compose up -d"
 
-echo "==> 等待健康检查"
+echo "==> 等待服务启动"
 for _ in $(seq 1 30); do
   if ssh "${NAS_HOST}" "curl -fsS --max-time 3 http://127.0.0.1:8088/api/health/live >/dev/null"; then
-    ssh "${NAS_HOST}" "docker compose -f '${APP_DIR}/compose.yaml' ps"
-    echo "PanBox 已就绪：http://${NAS_HOST}:8088"
-    exit 0
+    # Full SQLite checks can take seconds on the NAS. Only run after startup.
+    echo "==> 检查数据库就绪状态"
+    if ssh "${NAS_HOST}" "curl -fsS --max-time 60 http://127.0.0.1:8088/api/health" | python3 -c '
+import json, sys
+
+try:
+    report = json.load(sys.stdin)
+except (ValueError, OSError):
+    sys.exit(1)
+if not isinstance(report, dict) or report.get("ok") is not True or report.get("database") != "ok":
+    sys.exit(1)
+'; then
+      ssh "${NAS_HOST}" "docker compose -f '${APP_DIR}/compose.yaml' ps"
+      echo "PanBox 已就绪：http://${NAS_HOST}:8088"
+      exit 0
+    fi
+    echo "完整健康检查未通过，请检查数据库挂载、权限和容器日志。" >&2
+    exit 1
   fi
   sleep 2
 done

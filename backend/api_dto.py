@@ -18,7 +18,7 @@ from __future__ import annotations
 import json
 from typing import Any, Dict, Iterable, Optional
 
-from .resource_metadata import access_code, masked_url, redact
+from .resource_metadata import access_code, public_url_hint, redact, without_share_secrets
 
 # Whitelisted work fields for the keyed read-only API.
 PUBLIC_MEDIA_FIELDS = (
@@ -54,7 +54,6 @@ PUBLIC_SOURCE_FIELDS = (
     "raw_label",
     "filename",
     "file_size",
-    "ed2k_hash",
     "season",
     "season_end",
     "episode",
@@ -102,6 +101,13 @@ def _tags(value: Any) -> list:
     return [str(tag) for tag in tags if isinstance(tag, str)] if isinstance(tags, list) else []
 
 
+def _public_fields(row, fields):
+    return {
+        key: without_share_secrets(value, "****") if isinstance(value, str) else value
+        for key, value in _pick(row, fields).items()
+    }
+
+
 def public_source_payload(source: Dict[str, Any]) -> Dict[str, Any]:
     """One source for the keyed read-only API.
 
@@ -109,19 +115,13 @@ def public_source_payload(source: Dict[str, Any]) -> Dict[str, Any]:
     credential.  Full URLs and access codes are an admin-only reveal action;
     this DTO therefore has no opt-in plaintext branch.
     """
-    payload = _pick(source, PUBLIC_SOURCE_FIELDS)
-    # ``raw_label``/``filename`` are free text taken from the channel message:
-    # "提取码 abcd 链接 …" would otherwise hand the access code to the keyed
-    # consumer even while ``url_masked`` hides it.
-    for field in ("raw_label", "filename", "release_group"):
-        if payload.get(field):
-            payload[field] = redact(payload[field])
-    payload["tags"] = _tags(source.get("tags_json"))
+    payload = _public_fields(source, PUBLIC_SOURCE_FIELDS)
+    payload["tags"] = [without_share_secrets(tag, "****") for tag in _tags(source.get("tags_json"))]
     code = access_code(source.get("url") or "")
-    payload["url_masked"] = masked_url(source.get("url") or "")
+    payload["url_masked"] = public_url_hint(source.get("url") or "")
     payload["access_code_masked"] = "****" if code else ""
     payload["has_access_code"] = bool(code)
-    payload["last_check_error"] = redact(source.get("last_check_error")) if source.get("last_check_error") else None
+    payload["last_check_error"] = without_share_secrets(source.get("last_check_error"), "****") if source.get("last_check_error") else None
     return payload
 
 
@@ -132,7 +132,7 @@ def public_media_payload(item: Dict[str, Any]) -> Dict[str, Any]:
     envelope.  It always contains masked links; plaintext credentials are not
     part of the public API contract.
     """
-    media = _pick(item, PUBLIC_MEDIA_FIELDS)
+    media = _public_fields(item, PUBLIC_MEDIA_FIELDS)
     return {
         "media": media,
         "resources": [

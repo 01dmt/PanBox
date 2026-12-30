@@ -109,7 +109,7 @@ def audit_share_links(
                 ids = state["queue"][0]
                 with connect(db_path) as db:
                     rows = db.execute(
-                        f"SELECT id, url, metadata_json FROM source_records WHERE source_type='115' AND id IN ({','.join('?' for _ in ids)}) ORDER BY id",
+                        f"SELECT id, url, metadata_json, availability_status, last_checked_at FROM source_records WHERE source_type='115' AND id IN ({','.join('?' for _ in ids)}) ORDER BY id",
                         ids,
                     ).fetchall()
                 if not rows:
@@ -137,8 +137,9 @@ def audit_share_links(
                                 now = utc_now()
                                 for row in related:
                                     db.execute(
-                                        "UPDATE source_records SET availability_status='available', last_checked_at=?, last_check_error=NULL WHERE id=?",
-                                        (now, row["id"]),
+                                        """UPDATE source_records SET availability_status='available', last_checked_at=?,
+                                           last_check_error=NULL WHERE id=? AND url=? AND availability_status=? AND last_checked_at IS ?""",
+                                        (now, row["id"], row["url"], row["availability_status"], row["last_checked_at"]),
                                     )
                         except Share115Error as exc:
                             if exc.risk_control or exc.errno not in {*INVALID_SHARE_ERRNOS, *UNAVAILABLE_ERRNOS}:
@@ -150,7 +151,8 @@ def audit_share_links(
                                 break
                             if exc.errno in INVALID_SHARE_ERRNOS:
                                 for row in related:
-                                    outcome = remove_cancelled_source(row["id"], row["url"], row["metadata_json"], db_path)
+                                    outcome = remove_cancelled_source(row["id"], row["url"], row["metadata_json"], db_path,
+                                        probe_state=(row["availability_status"], row["last_checked_at"]))
                                     state["removed"] += outcome["removed"]
                                     state["media_removed"] += outcome["media_removed"]
                             else:

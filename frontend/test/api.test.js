@@ -63,6 +63,33 @@ test("detail API forwards AbortSignal and preserves AbortError identity", async 
   }
 });
 
+test("dashboard timeouts remain distinguishable from user cancellation, including body reads", async () => {
+  const { getDashboardOverview } = await import("../src/api.js");
+  const originalFetch = globalThis.fetch;
+  const originalTimer = globalThis.setTimeout;
+  try {
+    for (const delayBody of [false, true]) {
+      let expire;
+      globalThis.setTimeout = (callback) => { expire = callback; return 0; };
+      globalThis.fetch = async (_path, { signal }) => {
+        const wait = () => new Promise((_, reject) => {
+          signal.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")), { once: true });
+        });
+        return delayBody ? { ...jsonResponse({}), json: wait } : wait();
+      };
+      const controller = new AbortController();
+      const pending = getDashboardOverview(7, controller.signal);
+      await new Promise((resolve) => setImmediate(resolve));
+      expire();
+      await assert.rejects(pending, { name: "TimeoutError", message: "请求超时，请稍后重试。" });
+      assert.equal(controller.signal.aborted, false);
+    }
+  } finally {
+    globalThis.fetch = originalFetch;
+    globalThis.setTimeout = originalTimer;
+  }
+});
+
 test("group requests use their own page and keep source filters", async () => {
   const { getResourceGroup } = await import("../src/api.js");
   const originalFetch = globalThis.fetch;

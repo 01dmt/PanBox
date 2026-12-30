@@ -96,19 +96,22 @@ def resolve_channel_identity(
         row = None
         try:
             if not resolved_id and username:
-                row = db.execute(
-                    """SELECT channel_id, channel_username FROM ingestion_events
+                matches = db.execute(
+                    """SELECT channel_id, channel_username, MAX(rowid) FROM ingestion_events
                        WHERE service='telegram' AND channel_id IS NOT NULL AND channel_id != ''
                          AND lower(replace(coalesce(channel_username,''),'@','')) = ?
-                       ORDER BY rowid DESC LIMIT 1""",
+                       GROUP BY channel_id LIMIT 2""",
                     (username.casefold(),),
-                ).fetchone()
-            if not resolved_id and row is None and resolved_name:
+                ).fetchall()
+                if len(matches) > 1:
+                    raise ValueError("该用户名对应多个频道，请用 --channel-id 指定频道 ID。")
+                row = matches[0] if matches else None
+            if not resolved_id and not channel_username and resolved_name:
                 row = db.execute(
-                    """SELECT channel_id, channel_username FROM ingestion_events
+                    """SELECT channel_id, channel_username, MAX(rowid) FROM ingestion_events
                        WHERE service='telegram' AND channel_id IS NOT NULL AND channel_id != ''
                          AND replace(coalesce(channel_name,''),' ','') = ?
-                       ORDER BY rowid DESC LIMIT 1""",
+                       GROUP BY service HAVING COUNT(DISTINCT channel_id) = 1""",
                     (resolved_name.replace(" ", ""),),
                 ).fetchone()
         except sqlite3.OperationalError:
@@ -140,12 +143,12 @@ def existing_message_ids(*, channel_username: str | None, channel_id: str | None
         "COALESCE(status,'') != 'queued'",
     ]
     params: list[str] = []
-    if channel_username:
-        clauses.append("lower(replace(coalesce(channel_username,''),'@','')) = ?")
-        params.append(channel_username.casefold())
-    elif channel_id:
+    if channel_id:
         clauses.append("channel_id = ?")
         params.append(str(channel_id))
+    elif channel_username:
+        clauses.append("lower(replace(coalesce(channel_username,''),'@','')) = ?")
+        params.append(channel_username.lstrip("@").casefold())
     else:
         return set()
     with connect(db_path) as db:
@@ -163,12 +166,12 @@ def clear_interrupted_events(*, channel_username: str | None, channel_id: str | 
     """统计待恢复事件，不删除可能正由服务进程处理的记录。"""
     clauses = ["service='telegram'", "status='queued'"]
     params: list[str] = []
-    if channel_username:
-        clauses.append("lower(replace(coalesce(channel_username,''),'@','')) = ?")
-        params.append(channel_username.casefold())
-    elif channel_id:
+    if channel_id:
         clauses.append("channel_id = ?")
         params.append(str(channel_id))
+    elif channel_username:
+        clauses.append("lower(replace(coalesce(channel_username,''),'@','')) = ?")
+        params.append(channel_username.lstrip("@").casefold())
     else:
         return 0
     with connect(db_path) as db:

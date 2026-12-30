@@ -193,12 +193,55 @@ class ResourceQueryTests(unittest.TestCase):
         self.assertEqual(options["resource_classes"]["collection"], "合集")
         self.assertEqual(options["resource_classes"]["nsfw"], "成人/NSFW")
 
+    def test_channel_options_require_a_link_to_an_existing_source(self):
+        with connect(self.db) as db:
+            for i, (channel, key) in enumerate([
+                ("B", "missing"), ("B", "123:collection"), ("B", "115:movie"),
+                ("A", "123:collection"), ("C", "missing"), ("D", None),
+                (None, "115:movie"), ("", "115:movie"),
+            ]):
+                db.execute("""INSERT INTO ingestion_events(id,event_id,channel_name,raw_text,received_at)
+                              VALUES (?,?,?,'','2026')""", (str(i), str(i), channel))
+                if key:
+                    db.execute("""INSERT INTO ingestion_links(ingestion_id,source_key,provider,source_type,url)
+                                  VALUES (?,?,'115','share','local')""", (str(i), key))
+        self.assertEqual(get_resource_filters(self.db)["channels"], ["A", "B"])
+        with connect(self.db) as db:
+            db.execute("DELETE FROM ingestion_links WHERE source_key='123:collection'")
+        self.assertEqual(get_resource_filters(self.db)["channels"], ["B"])
+
     def test_resource_summary_keeps_global_quick_filter_counts(self):
         result = list_resources(resource_class="collection", db_path=self.db)
         self.assertEqual(result["total"], 1)
         self.assertEqual(result["summary"]["total"], 2)
         self.assertEqual(result["summary"]["unrecognized"], 1)
         self.assertEqual(result["summary"]["series"], 1)
+
+    def test_initial_load_uses_covering_indexes_and_pages_before_reading_details(self):
+        # Trace the actual web queries, including the sidebar. A small fixture
+        # hides accidental scans of multi-gigabyte raw_text on the NAS.
+        queries = []
+
+        def traced(path):
+            db = connect(path)
+            db.set_trace_callback(queries.append)
+            return db
+
+        with patch("backend.resources.connect", traced), patch("backend.repository.connect", traced):
+            list_resources(db_path=self.db)
+            get_resource_filters(self.db)
+            get_stats(self.db)
+        with connect(self.db) as db:
+            def plan(marker):
+                sql = next(q for q in queries if marker in q)
+                return " ".join(r[3] for r in db.execute("EXPLAIN QUERY PLAN " + sql))
+
+            for marker in ("AS available", "SELECT DISTINCT year FROM resources", "SELECT DISTINCT j.value", "WITH source_facts AS"):
+                with self.subTest(marker=marker):
+                    self.assertIn("COVERING INDEX idx_sources_facets", plan(marker))
+            self.assertIn("idx_sources_updated", plan("ORDER BY r.updated_at DESC"))
+            self.assertIn("COVERING INDEX idx_event_channels", plan("SELECT DISTINCT channel_name"))
+            self.assertFalse(any("SELECT COUNT(*) FROM resources r" in sql for sql in queries))
 
     def test_group_headers_cover_structured_filters_without_reading_source_bodies(self):
         # Keep the bound parameters: SQLite's choice of a partial index depends

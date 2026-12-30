@@ -30,7 +30,7 @@
 
 ## 2. 首次部署（不含数据）
 
-在 Mac 仓库根目录执行：
+本机需要 SSH、rsync 和 Python 3（用于校验健康检查响应）。在 Mac 仓库根目录执行：
 
 ```bash
 ./scripts/deploy-nas.sh
@@ -41,9 +41,9 @@
 1. 把工作树同步到 `codex-unraid:/mnt/user/appdata/panbox/app`（排除 `data/`、`.env`、虚拟环境和前端依赖）。
 2. 首次运行时复制本机 `.env`，并补齐 `MEDIA_ADMIN_NETWORKS`。
 3. 执行 `docker build -t panbox:local`，然后 `docker compose up -d`。
-4. 轮询 `/api/health`，成功后输出容器状态。
+4. 轮询 `/api/health/live` 等待进程启动。容器的周期性健康检查也使用此接口。随后访问一次 `/api/health`，最多等待 60 秒。只有响应中 `ok` 为布尔值 `true` 且 `database` 为 `"ok"` 才报告部署成功。
 
-脚本不会同步数据库，也不会覆盖 NAS 上已有的 `.env`。
+脚本不会同步数据库，也不会覆盖 NAS 上已有的 `.env`。就绪检查失败时脚本以非零状态退出，已启动的容器不会自动回滚。可在容器内执行 `python app.py --db /app/data/media.db check-db` 只读排查，命令不会创建数据库、运行迁移或修复索引。
 
 ## 3. 首次数据迁移
 

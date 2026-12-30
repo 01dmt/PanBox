@@ -112,6 +112,26 @@ class CancelledShareTests(unittest.TestCase):
             }),))
         self.assertEqual(cleanup_cancelled_shares(self.db), {"removed": 1, "media_removed": 1})
 
+    def test_manual_success_supersedes_cached_cancellation(self):
+        from backend.resources import check_resource
+        source_id = self.mark_cancelled()
+        with patch("backend.resources.probe", return_value=("available", None)):
+            self.assertEqual(check_resource(source_id, self.db)["availability_status"], "available")
+        self.assertEqual(cleanup_cancelled_shares(self.db)["removed"], 0)
+        self.assertEqual(enrich_media_share_sources(self.mid, db_path=self.db)["removed"], 0)
+        self.assertEqual(get_media(self.mid, self.db)["source_count"], 1)
+
+    def test_late_cancellation_cannot_overwrite_new_check(self):
+        client = Share115Client()
+        def cancel_after_success(url):
+            with connect(self.db) as db:
+                db.execute("UPDATE source_records SET availability_status='available', last_checked_at='new'")
+            raise Share115Error("cancelled", CANCELLED_ERRNO)
+        client.fetch_snapshot = cancel_after_success
+        result = enrich_media_share_sources(self.mid, db_path=self.db, client=client)
+        self.assertEqual(result["removed"], 0)
+        self.assertEqual(get_media(self.mid, self.db)["source_count"], 1)
+
     def test_wrong_password_and_network_failure_do_not_delete_sources(self):
         for code in [None, 4100008, 4100012]:
             enrich_media_share_sources(self.mid, db_path=self.db, client=self.client_error(code), force=True)

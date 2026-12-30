@@ -68,6 +68,12 @@ export const RESOURCE_DEFAULTS = Object.freeze({
   pageSize: 30,
 });
 
+// Debounce typing within a view only. A new route must never submit the
+// previous screen's query, even for one render before an effect runs.
+export function currentSearch(view, search, settled) {
+  return search && settled.view === view ? settled.search : search;
+}
+
 export function isCatalogView(view) {
   return ["library", "movies", "tv"].includes(view);
 }

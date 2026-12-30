@@ -1,7 +1,7 @@
 """Pure source presentation helpers, shared by schema and resource queries."""
 import json
 import re
-from urllib.parse import parse_qs, urlsplit, urlunsplit, urlencode
+from urllib.parse import parse_qs, unquote, urlsplit, urlunsplit, urlencode
 
 from .collection_markers import COLLECTION_RE
 
@@ -224,6 +224,22 @@ def access_code(url):
         return ''
 
 
+def public_url_hint(url):
+    """Never expose a usable URL, even when the path itself is the credential."""
+    try:
+        parts = urlsplit(url)
+        if parts.scheme == 'ed2k':
+            return 'ed2k://****'
+        host = (parts.hostname or '').removeprefix('www.')
+        if parts.scheme in {'http', 'https'} and host in {
+            '115.com', '115cdn.com', '123865.com', '123pan.com', 'guangyapan.com',
+        }:
+            return f'{parts.scheme}://{host}/s/****'
+    except ValueError:
+        pass
+    return ''
+
+
 def masked_url(url):
     try:
         p = urlsplit(url)
@@ -265,10 +281,31 @@ def redact(value):
     )
     # 访问码：abcd / 提取码: ab-cd / 提取码 abcd — a separator is required.
     return re.sub(
-        r'(' + CN_SECRET_LABEL + r')(' + SEPARATOR + r')([^\s，。；、,;:：]{2,32})',
+        r'(' + CN_SECRET_LABEL + r')(' + SEPARATOR + r')(?![（(]\d{4}[）)])([^\s，。；、,;:：]{2,32})',
         r'\1\2****',
         text,
     )
+
+
+_SHARE_TEXT = re.compile(
+    r"(?i)ed2k://\|file\|[^|\r\n]*\|[^\s]+|(?:ed2k|https?)://[^\s<>]+"
+)
+ACCESS_CODE_PREFIX = r"(?:" + CN_SECRET_LABEL + r"|password|pwd)[：:=\s]+"
+_ACCESS_TEXT = re.compile(
+    r"(?i)(?:" + ACCESS_CODE_PREFIX +
+    r"|(?<![a-z0-9_])(?:" + SECRET_KEY + r"|[?&#]code)\s*[:：=][：:=\s]*)"
+    r"(?![（(]\d{4}[）)])[^\s，。；、,;:：]+"
+)
+
+
+def without_share_secrets(value, replacement=''):
+    """Sanitize before title tokenization, which otherwise loses the code label."""
+    text = str(value or '')
+    decoded = unquote(text) if '%' in text else text
+    cleaned = _SHARE_TEXT.sub(replacement, decoded)
+    cleaned = _ACCESS_TEXT.sub(replacement, cleaned)
+    cleaned = redact(cleaned)
+    return cleaned.strip() if cleaned != decoded else text
 
 
 def snapshot_state(metadata):

@@ -67,7 +67,7 @@ def refresh_titles(
         "scanned": 0, "changed": 0, "linked": 0, "bundles": 0, "skipped": 0,
         "samples": [], "series_samples": [], "bundle_samples": [], "changed_ids": [],
     }
-    pending_titles: list[tuple[int, str]] = []
+    pending_titles: list[tuple[Any, str]] = []
     pending_series: list[tuple[int, str]] = []
     pending_bundles: list[int] = []
     for row, heading in _stored_headings(db_path):
@@ -83,7 +83,8 @@ def refresh_titles(
         if not title or title == "未命名":
             result["skipped"] += 1
             continue
-        if details.get("collection") and not row["has_filename"] and not row["is_bundle"]:
+        if (details.get("collection") and not row["has_filename"] and not row["is_bundle"]
+                and row["tmdb_status"] != "matched"):
             # 整包分享：系列标记 + 只有分享链接、没有文件名 → 拆不出成员，不能当单片。
             result["bundles"] += 1
             if len(result["bundle_samples"]) < SAMPLE_LIMIT:
@@ -107,32 +108,43 @@ def refresh_titles(
         result["changed_ids"].append(int(row["id"]))
         if len(result["samples"]) < SAMPLE_LIMIT:
             result["samples"].append({"id": row["id"], "before": row["title"], "after": title})
-        pending_titles.append((row["id"], title))
+        pending_titles.append((row, title))
 
     if not apply or not (pending_titles or pending_series or pending_bundles):
         return result
 
     now = utc_now()
     with connect(db_path) as connection:
-        for media_id, title in pending_titles:
+        for row, title in pending_titles:
+            media_id = int(row["id"])
             # 只改标题：类型和年份是导入时用整段原文判定的，用首行重算会把
             # 「霍比特人」这类电影翻成 tv，反倒让匹配更差。
-            connection.execute(
+            updated = connection.execute(
                 """
                 UPDATE media_items
                    SET title = ?, normalized_title = ?,
                        tmdb_status = 'pending', last_tmdb_error = NULL,
                        match_confidence = NULL, match_method = NULL, updated_at = ?
-                 WHERE id = ?
+                 WHERE id = ? AND tmdb_id IS NULL AND tmdb_status!='matched'
+                   AND resource_kind='media' AND title=? AND year IS ? AND media_type=?
                 """,
-                (title, normalize_title(title), now, media_id),
+                (title, normalize_title(title), now, media_id, row["title"], row["year"], row["media_type"]),
             )
+            if not updated.rowcount:
+                result["changed_ids"].remove(media_id)
+                result["changed"] -= 1
+                result["samples"] = [sample for sample in result["samples"] if sample["id"] != media_id]
+                continue
             connection.execute("DELETE FROM tmdb_candidates WHERE media_id = ?", (media_id,))
             connection.execute("DELETE FROM imdb_lookups WHERE media_id = ?", (media_id,))
         for media_id, series_title in pending_series:
             attach_series(connection, media_id, series_title)
         for media_id in pending_bundles:
-            connection.execute("UPDATE media_items SET is_bundle = 1, updated_at = ? WHERE id = ?", (now, media_id))
+            if not connection.execute(
+                "UPDATE media_items SET is_bundle = 1, updated_at = ? "
+                "WHERE id = ? AND tmdb_status!='matched' AND tmdb_id IS NULL", (now, media_id),
+            ).rowcount:
+                result["bundles"] -= 1
     return result
 
 
@@ -150,33 +162,50 @@ def normalize_episode_suffix_titles(
     title has at least one real TV row; the suffix must also be 19..999, so
     sequel numbers and years are left alone.  Matched rows are never touched.
     """
-    with connect(db_path) as connection:
-        rows = connection.execute(
-            """
-            SELECT id, title, media_type, tmdb_status, year
-            FROM media_items
-            WHERE is_bundle = 0 AND is_metadata = 0 AND resource_kind = 'media'
-            ORDER BY id
-            """
-        ).fetchall()
-        matched_ranges = connection.execute(
-            """
-            SELECT m.title, m.year, MIN(s.episode) AS min_episode, MAX(s.episode) AS max_episode
-            FROM media_items m
-            JOIN source_records s ON s.media_id = m.id
-            WHERE m.media_type = 'tv' AND m.tmdb_status = 'matched'
-              AND m.year IS NOT NULL AND s.episode IS NOT NULL
-            GROUP BY m.id
-            """
-        ).fetchall()
     target_ids = {int(value) for value in media_ids} if media_ids is not None else None
+    if target_ids == set():
+        return {"scanned": 0, "changed": 0, "samples": [], "changed_ids": []}
+    with connect(db_path) as connection:
+        select = """SELECT id, title, media_type, tmdb_status, year FROM media_items
+                    WHERE is_bundle=0 AND is_metadata=0 AND resource_kind='media'"""
+        ranges = """
+            SELECT m.title, m.year, MIN(s.episode) AS min_episode, MAX(s.episode) AS max_episode
+            FROM media_items m JOIN source_records s ON s.media_id = m.id
+            WHERE m.media_type = 'tv' AND m.tmdb_status = 'matched'
+              AND m.year IS NOT NULL AND s.episode IS NOT NULL"""
+        if target_ids is None:
+            rows = connection.execute(select + " ORDER BY id").fetchall()
+            context = rows
+            matched_ranges = connection.execute(ranges + " GROUP BY m.id").fetchall()
+        else:
+            rows = connection.execute(
+                select + " AND id IN (SELECT value FROM json_each(?)) ORDER BY id",
+                (json.dumps(sorted(target_ids)),),
+            ).fetchall()
+            # The indexed prefix lookup includes TV siblings like 牧神记80.
+            # The parser below still requires the exact same base title.
+            context = []
+            bases = {parts[0] for row in rows if (parts := split_episode_suffix(row["title"]))}
+            for base in bases:
+                context.extend(connection.execute(
+                    select + """ AND media_type='tv' AND trim(title, ' \t-–—|·') >= ?
+                                 AND trim(title, ' \t-–—|·') < ?""",
+                    (base, base + chr(0x10ffff)),
+                ))
+            matched_ids = [r["id"] for r in context if r["title"] in bases and r["tmdb_status"] == "matched"]
+            matched_ranges = connection.execute(
+                ranges + " AND m.id IN (SELECT value FROM json_each(?)) GROUP BY m.id",
+                (json.dumps(matched_ids),),
+            ).fetchall() if matched_ids else []
     base_tv_titles = {
         str(row["title"] or "")
-        for row in rows
+        for row in context
         if row["media_type"] == "tv" and row["tmdb_status"] == "matched"
     }
+    if target_ids is not None:
+        base_tv_titles.update(parts[0] for row in context if (parts := split_episode_suffix(row["title"])))
     base_matched_years: dict[str, set[int]] = {}
-    for row in rows:
+    for row in context:
         if row["media_type"] == "tv" and row["tmdb_status"] == "matched" and row["year"]:
             base_matched_years.setdefault(str(row["title"] or ""), set()).add(int(row["year"]))
     base_episode_ranges: dict[str, list[tuple[int, int, int]]] = {}
@@ -195,7 +224,7 @@ def normalize_episode_suffix_titles(
             base, episode = parsed
             groups.setdefault(base, []).append((row, episode))
 
-    pending: list[tuple[int, str, int, int | None]] = []
+    pending: list[tuple[Any, str, int, int | None]] = []
     for base, entries in groups.items():
         # A single ``机动搜查队404`` must not become an episode just because
         # the suffix is numeric; require the base to have a TV sibling (or an
@@ -221,33 +250,40 @@ def normalize_episode_suffix_titles(
                 }
                 if len(covering) == 1:
                     base_year = next(iter(covering))
-            pending.append((media_id, base, episode, base_year))
+            pending.append((row, base, episode, base_year))
 
     result: dict[str, Any] = {
         "scanned": scanned,
         "changed": len(pending),
         "samples": [
-            {"id": media_id, "before": next(row["title"] for row, _ in groups[base] if int(row["id"]) == media_id), "after": base, "episode": episode}
-            for media_id, base, episode, _ in pending[:12]
+            {"id": row["id"], "before": row["title"], "after": base, "episode": episode}
+            for row, base, episode, _ in pending[:12]
         ],
-        "changed_ids": [media_id for media_id, _, _, _ in pending],
+        "changed_ids": [row["id"] for row, _, _, _ in pending],
     }
     if not apply or not pending:
         return result
     now = utc_now()
     with connect(db_path) as connection:
-        for media_id, base, episode, base_year in pending:
-            connection.execute(
+        for row, base, episode, base_year in pending:
+            media_id = row["id"]
+            updated = connection.execute(
                 """
                 UPDATE media_items
                    SET title = ?, normalized_title = ?, media_type = 'tv',
                        year = COALESCE(year, ?),
                        tmdb_status = 'pending', last_tmdb_error = NULL,
                        match_confidence = NULL, match_method = NULL, updated_at = ?
-                 WHERE id = ?
+                 WHERE id = ? AND tmdb_id IS NULL AND tmdb_status!='matched'
+                   AND resource_kind='media' AND title=? AND year IS ? AND media_type=?
                 """,
-                (base, normalize_title(base), base_year, now, media_id),
+                (base, normalize_title(base), base_year, now, media_id, row["title"], row["year"], row["media_type"]),
             )
+            if not updated.rowcount:
+                result["changed_ids"].remove(media_id)
+                result["changed"] -= 1
+                result["samples"] = [sample for sample in result["samples"] if sample["id"] != media_id]
+                continue
             connection.execute(
                 """
                 UPDATE source_records
@@ -305,7 +341,7 @@ def repair_episode_base_years(
         by_title.setdefault(str(row["title"] or ""), []).append(
             (int(row["min_episode"]), int(row["max_episode"]), int(row["year"]))
         )
-    pending: list[tuple[int, str, int]] = []
+    pending: list[tuple[Any, int]] = []
     scanned = 0
     for row in rows:
         if limit is not None and scanned >= limit:
@@ -319,27 +355,34 @@ def repair_episode_base_years(
             if min_episode <= first <= max_episode or min_episode <= last <= max_episode
         }
         if len(years) == 1:
-            pending.append((int(row["id"]), str(row["title"] or ""), next(iter(years))))
+            pending.append((row, next(iter(years))))
     result: dict[str, Any] = {
         "scanned": scanned,
         "changed": len(pending),
-        "samples": [{"id": media_id, "title": title, "year": year} for media_id, title, year in pending[:12]],
-        "changed_ids": [media_id for media_id, _, _ in pending],
+        "samples": [{"id": row["id"], "title": row["title"], "year": year} for row, year in pending[:12]],
+        "changed_ids": [row["id"] for row, _ in pending],
     }
     if not apply or not pending:
         return result
     now = utc_now()
     with connect(db_path) as connection:
-        for media_id, _, year in pending:
-            connection.execute(
+        for row, year in pending:
+            media_id = row["id"]
+            updated = connection.execute(
                 """
                 UPDATE media_items
                    SET year = ?, tmdb_status = 'pending', last_tmdb_error = NULL,
                        match_confidence = NULL, match_method = NULL, updated_at = ?
-                 WHERE id = ?
+                 WHERE id = ? AND tmdb_id IS NULL AND tmdb_status!='matched'
+                   AND resource_kind='media' AND title=? AND year IS ? AND media_type=?
                 """,
-                (year, now, media_id),
+                (year, now, media_id, row["title"], row["year"], row["media_type"]),
             )
+            if not updated.rowcount:
+                result["changed_ids"].remove(media_id)
+                result["changed"] -= 1
+                result["samples"] = [sample for sample in result["samples"] if sample["id"] != media_id]
+                continue
             connection.execute("DELETE FROM tmdb_candidates WHERE media_id = ?", (media_id,))
             connection.execute("DELETE FROM imdb_lookups WHERE media_id = ?", (media_id,))
     return result

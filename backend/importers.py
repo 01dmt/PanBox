@@ -3,15 +3,15 @@ from __future__ import annotations
 import hashlib
 import re
 import unicodedata
+from dataclasses import dataclass, field, replace
 from decimal import Decimal
-from dataclasses import dataclass, field
 from typing import Iterable, Iterator, Optional
 from urllib.parse import quote, unquote, urlsplit, urlunsplit
 
 import wordninja
 
 from .recognition import parse as parse_recognition
-from .resource_metadata import clean_person_name
+from .resource_metadata import ACCESS_CODE_PREFIX, clean_person_name, without_share_secrets
 from .collection_markers import COLLECTION_RE as SHARE_COLLECTION_RE, STRIP_COLLECTION_RE
 
 
@@ -19,7 +19,7 @@ from .collection_markers import COLLECTION_RE as SHARE_COLLECTION_RE, STRIP_COLL
 # treat cloud shares uniformly while preserving the provider on each source.
 # 123865.com/123pan.com are 123 网盘; guangyapan.com is 光鸭云盘.
 SHARE_URL_RE = re.compile(
-    r"https?://(?:www\.)?(?:115(?:cdn)?|123865|123pan|guangyapan)\.com/s/[^\s\t<>]+",
+    r"https?://(?:www\.)?(?:115(?:cdn)?|123865|123pan|guangyapan)\.com/s/(?:[^\s\t<>，；、。,;]|[,;](?!https?://))+",
     re.IGNORECASE,
 )
 ED2K_RE = re.compile(
@@ -167,7 +167,7 @@ SITE_PREFIX_RE = re.compile(
     r"(?:com|net|org|la|cc|tv|me|info|xyz|top|club|vip|cn|io|co|site|online|link)"
     r"\s*(?:[\]】)）]\s*)?\s*[@＠]\s*"
 )
-ACCESS_CODE_RE = re.compile(r"(?i)(?:访问码|提取码|访问密码|密码|password|pwd)\s*[：:=\s]+([A-Za-z0-9]{2,16})")
+ACCESS_CODE_RE = re.compile(ACCESS_CODE_PREFIX + r"([A-Za-z0-9]{2,16})", re.I)
 TMDB_ID_RE = re.compile(r"(?i)\{?\s*tmdb(?:id)?\s*[-:=：]\s*(\d+)\s*\}?")
 # 「{tv tmdb-206484}」这类简写也带类型提示（剧集/电影为中文别名）。
 TMDB_TYPED_ID_RE = re.compile(r"(?i)\{?\s*(movie|tv|剧集|电影)\s+tmdb(?:id)?\s*[-:=：]\s*(\d+)\s*\}?")
@@ -583,7 +583,7 @@ def _cut_unclosed_bracket(value: str) -> str:
 
 def parse_share_heading(value: str) -> dict[str, object]:
     """Public entry point: channel heading → title/year/season metadata."""
-    return _share_heading_details(value)
+    return _share_heading_details(without_share_secrets(value))
 
 
 def _valid_episode_total(total: int) -> bool:
@@ -861,7 +861,11 @@ def parse_share_line(
     parsed_url = urlsplit(url)
     query_text = parsed_url.query.lower()
     if not any(key in query_text for key in ("password=", "pwd=")):
-        code_match = ACCESS_CODE_RE.search("\n".join(value for value in (line, context or "", access_context or "") if value))
+        # Never take a code from another URL in the heading or on the next line.
+        nearby = (context or "").splitlines()
+        if any(SHARE_URL_RE.search(value) for value in nearby):
+            nearby = nearby[1 + max(i for i, value in enumerate(nearby) if SHARE_URL_RE.search(value)):]
+        code_match = ACCESS_CODE_RE.search("\n".join((line, access_context or "", *nearby)))
         if code_match:
             host = (parsed_url.hostname or "").lower().removeprefix("www.")
             key = "pwd" if host in {"123865.com", "123pan.com"} else "password"
@@ -879,7 +883,8 @@ def parse_share_line(
     # 「分享：热心网友」的人物记录。这条规则只对该频道生效。
     if channel_specific and heading and _is_channel_attr_line(heading):
         heading = None
-    details = _share_heading_details(heading or label)
+    label = without_share_secrets(label)
+    details = _share_heading_details(without_share_secrets(heading) if heading else label)
     if heading is None and not SHARE_LABEL_PREFIX_RE.match(label):
         # Preserve the established one-line format while extracting episode and
         # technical metadata when it is present beside the URL.  A field label
@@ -959,32 +964,38 @@ def iter_share_sources(
     content_targets = extract_tmdb_targets(content)
     message_sizes = parse_share_sizes(content)
     for index, line in enumerate(lines):
-        match = SHARE_URL_RE.search(line)
-        if not match:
+        matches = list(SHARE_URL_RE.finditer(line))
+        if not matches:
             continue
-        prefix = line[: match.start()].strip("\ufeff \t")
+        prefix = line[:matches[0].start()].strip("\ufeff \t")
         label = prefix.split("\t", 1)[0].strip() if prefix else ""
         context = person_context or (
             _find_share_heading(lines, index, channel_specific=channel_specific)
             if _is_generic_share_label(label) or channel_specific
             else None
         )
-        access_context = lines[index + 1] if index + 1 < len(lines) and ACCESS_CODE_RE.search(lines[index + 1]) else None
-        parsed = parse_share_line(
-            line,
-            context=context,
-            access_context=access_context,
-            person_context=person_context,
-            channel_specific=channel_specific,
-            message_sizes=message_sizes,
-        )
-        if parsed:
-            if content_targets:
-                parsed.metadata["explicit_tmdb_ids"] = list(dict.fromkeys(tmdb_id for tmdb_id, _ in content_targets))
-                parsed.metadata["explicit_tmdb"] = [
-                    {"id": tmdb_id, "type": media_type} for tmdb_id, media_type in content_targets
-                ]
-            yield parsed
+        following = lines[index + 1] if index + 1 < len(lines) else ""
+        access_context = following if not SHARE_URL_RE.search(following) and ACCESS_CODE_RE.search(following) else None
+        for pos, match in enumerate(matches):
+            last = pos + 1 == len(matches)
+            end = len(line) if last else matches[pos + 1].start()
+            # Share a title, never a neighbouring link's password or query.
+            segment = line[:end] if not pos else f"{without_share_secrets(prefix)} {line[match.start():end]}"
+            parsed = parse_share_line(
+                segment,
+                context=context if not pos or not context else without_share_secrets(context),
+                access_context=access_context if last else None,
+                person_context=person_context,
+                channel_specific=channel_specific,
+                message_sizes=message_sizes,
+            )
+            if parsed:
+                if content_targets:
+                    parsed.metadata["explicit_tmdb_ids"] = list(dict.fromkeys(tmdb_id for tmdb_id, _ in content_targets))
+                    parsed.metadata["explicit_tmdb"] = [
+                        {"id": tmdb_id, "type": media_type} for tmdb_id, media_type in content_targets
+                    ]
+                yield replace(parsed, raw_text=line) if len(matches) > 1 else parsed
 
 
 def trim_unbalanced_brackets(value: str) -> str:
@@ -1203,6 +1214,9 @@ def parse_ed2k_link(
     try:
         file_size = int(parts[3])
     except ValueError:
+        return None
+    # SQLite INTEGER is signed, even for sizes supplied as decimal strings.
+    if not 0 <= file_size <= 2**63 - 1:
         return None
     ed2k_hash = parts[4].upper()
     stem = MEDIA_EXTENSION_RE.sub("", filename)

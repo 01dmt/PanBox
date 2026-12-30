@@ -519,13 +519,13 @@ export default function Dashboard({ onPending, onReview, onResources, onImports 
   }, [autoRefresh, load]);
 
   if (!data && loading) return <DashboardSkeleton />;
-  if (!data && error) {
+  if (!data) {
     return (
       <main className="dash-page" aria-label="仪表盘">
         <div className="dash-top"><div><span className="dash-kicker">OVERVIEW</span><h1>仪表盘</h1><p>无法读取仪表盘数据。</p></div></div>
         <div className="dash-load-error" role="alert">
           <AlertTriangle size={20} />
-          <div><strong>数据加载失败</strong><p>{error}</p></div>
+          <div><strong>数据加载失败</strong><p>{error || "请稍后重试。"}</p></div>
           <button type="button" className="dash-btn primary" onClick={() => load()}>重新加载</button>
         </div>
       </main>

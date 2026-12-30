@@ -259,7 +259,10 @@ def auto_link_existing_candidates(
         payload = top.get("payload") or {}
         try:
             details = normalize_details(payload, top["media_type"])
-            link_tmdb(media_id, details, top["score"], "auto", db_path)
+            if link_tmdb(media_id, details, top["score"], "auto", db_path,
+                         only_if_unmatched=True, expected=candidates[0]) is None:
+                skipped += 1
+                continue
         except (KeyError, TypeError, ValueError):
             errors += 1
             continue
@@ -338,10 +341,14 @@ def rescore_movie_type_conflicts(
         evidence["type_conflict"] = False
         payload["_match_evidence"] = evidence
         with connect(db_path) as connection:
-            connection.execute(
-                "UPDATE tmdb_candidates SET score=?, payload_json=? WHERE id=?",
+            if not connection.execute(
+                "UPDATE tmdb_candidates SET score=?, payload_json=? WHERE id=? "
+                "AND EXISTS (SELECT 1 FROM media_items m WHERE m.id=tmdb_candidates.media_id "
+                "AND m.tmdb_id IS NULL AND m.tmdb_status!='matched')",
                 (score, json.dumps(payload, ensure_ascii=False), row["candidate_id"]),
-            )
+            ).rowcount:
+                skipped += 1
+                continue
         updated += 1
     return {"candidate_rows": len(rows), "updated": updated, "protected": protected, "skipped": skipped}
 
@@ -366,18 +373,14 @@ def apply_movie_candidates(
     missing = 0
     with connect(db_path) as connection:
         for media_id in ids:
-            row = connection.execute(
-                "SELECT id FROM media_items WHERE id=? AND media_type='tv' AND tmdb_status!='matched'"
+            if not connection.execute(
+                "UPDATE media_items SET media_type='movie', updated_at=? WHERE id=? AND media_type='tv'"
+                " AND tmdb_id IS NULL AND tmdb_status!='matched'"
                 " AND is_bundle=0 AND is_metadata=0 AND resource_kind='media'",
-                (media_id,),
-            ).fetchone()
-            if not row:
+                (utc_now(), media_id),
+            ).rowcount:
                 missing += 1
                 continue
-            connection.execute(
-                "UPDATE media_items SET media_type='movie', updated_at=? WHERE id=?",
-                (utc_now(), media_id),
-            )
             connection.execute(
                 "UPDATE source_records SET season=NULL, season_end=NULL, episode=NULL WHERE media_id=?",
                 (media_id,),

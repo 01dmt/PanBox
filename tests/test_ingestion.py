@@ -3,13 +3,15 @@ from __future__ import annotations
 import concurrent.futures
 import inspect
 import tempfile
-import time
 import unittest
 from unittest.mock import patch
 from pathlib import Path
 
 from backend.importers import ParsedSource
-from backend.ingestion import _auto_match_media, _event_lock, _finalize_event, _lsp115_person_context, _retry_event, get_event, receive, reprocess_ignored
+from backend.ingestion import (
+    _auto_match_media, _event_lock, _finalize_event, _lsp115_person_context, _retry_event,
+    get_event, get_task_queue, receive, reprocess_ignored, shutdown_task_queue,
+)
 from backend.repository import _format_ingestion_episode_labels, get_media, get_stats, import_content, list_ingestion_records, list_media, pending_media_ids
 from backend.schema import connect
 from backend.share115 import Share115Error
@@ -19,25 +21,31 @@ from backend.tmdb import search_media
 class IngestionTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp_dir.cleanup)
         self.db_path = Path(self.temp_dir.name) / "media.db"
-        self._probe_patch = patch("backend.ingestion.Share115Client.probe_share")
-        self._probe_patch.start()
-        self._probe_123_patch = patch("backend.ingestion.Share123Client.probe_share")
-        self._probe_123_patch.start()
-
-    def tearDown(self) -> None:
-        self._probe_123_patch.stop()
-        self._probe_patch.stop()
-        self.temp_dir.cleanup()
+        for dependency in (
+            "Share115Client.probe_share", "Share123Client.probe_share",
+            "cache_channel_avatar", "fetch_public_channel_avatar",
+        ):
+            stub = patch(f"backend.ingestion.{dependency}", return_value=None)
+            stub.start()
+            self.addCleanup(stub.stop)
+        tmdb = patch("backend.ingestion.TmdbClient")
+        tmdb.start().return_value.configured = False
+        self.addCleanup(tmdb.stop)
+        # Stop workers before restoring clients or removing their temporary database.
+        self.addCleanup(shutdown_task_queue, self.db_path)
 
     def wait_for_status(self, ingestion_id: str) -> dict:
-        deadline = time.monotonic() + 3
-        while time.monotonic() < deadline:
-            event = get_event(ingestion_id, self.db_path)
-            if event and event["status"] != "queued":
-                return event
-            time.sleep(0.01)
-        self.fail("ingestion event remained queued")
+        # Retries may start with status=imported. Links can be committed before
+        # the event summary, and auto-matching can continue after that summary.
+        queue = get_task_queue(self.db_path)
+        self.assertTrue(queue.wait_idle(timeout=3), "ingestion worker did not finish")
+        self.assertEqual(queue.stats()["failed"], 0)
+        event = get_event(ingestion_id, self.db_path)
+        self.assertIsNotNone(event)
+        self.assertNotEqual(event["status"], "queued")
+        return event
 
     def test_recovery_respects_existing_event_lock(self):
         body = {"event_id": "locked", "source": {"service": "test"}, "message": {"text": "Test https://115.com/s/lock"}}
@@ -182,15 +190,8 @@ class IngestionTests(unittest.TestCase):
 
         with patch("backend.ingestion.expand_resource_pages", return_value="电影 (2024) https://115.com/s/retry"), patch("backend.ingestion.TmdbClient") as client_type:
             client_type.return_value.configured = False
-            reprocess_ignored(db_path=self.db_path)
-            deadline = time.monotonic() + 3
-            while time.monotonic() < deadline:
-                event = get_event(first["id"], self.db_path)
-                if event and event["status"] != "ignored":
-                    break
-                time.sleep(0.01)
-            else:
-                self.fail("ingestion retry remained ignored")
+            self.assertEqual(reprocess_ignored(db_path=self.db_path)["queued"], 1)
+            event = self.wait_for_status(first["id"])
 
         # The source belongs to this very event's own import batch, so a re-run
         # reports the event as imported instead of mislabelling it duplicate.
@@ -213,18 +214,12 @@ class IngestionTests(unittest.TestCase):
             client_type.return_value.configured = False
             result = reprocess_ignored(db_path=self.db_path)
             self.assertEqual(result["queued"], 1)
-            deadline = time.monotonic() + 3
-            while time.monotonic() < deadline:
-                event = get_event(first["id"], self.db_path)
-                with connect(self.db_path) as db:
-                    linked_media = db.execute("SELECT media_id FROM ingestion_links WHERE ingestion_id=?", (first["id"],)).fetchone()[0]
-                if event and linked_media is not None:
-                    break
-                time.sleep(0.01)
-            else:
-                self.fail("orphaned ingestion event was not repaired")
+            event = self.wait_for_status(first["id"])
 
         self.assertEqual(event["status"], "imported")
+        linked_media = event["links"][0]["media_id"]
+        self.assertIsNotNone(linked_media)
+        self.assertEqual(event["media_ids"], [linked_media])
         self.assertIsNone(event["error"])
 
     def test_public_channel_username_is_cached_on_ingestion_record(self) -> None:
@@ -243,13 +238,7 @@ class IngestionTests(unittest.TestCase):
                 },
                 self.db_path,
             )
-            deadline = time.monotonic() + 3
-            event = None
-            while time.monotonic() < deadline:
-                event = get_event(result["id"], self.db_path)
-                if event and event.get("channel_avatar_url"):
-                    break
-                time.sleep(0.01)
+            event = self.wait_for_status(result["id"])
 
         self.assertEqual(event["channel_username"], "ExampleChannel")
         self.assertEqual(event["message_url"], "https://t.me/ExampleChannel/1")
@@ -352,7 +341,15 @@ class IngestionTests(unittest.TestCase):
         # LIKE wildcards are escaped: "%" matches nothing here, "_" only the
         # records that literally contain an underscore.
         self.assertEqual(matched(query="%"), [])
-        self.assertEqual(matched(query="_"), ["search-alpha", "search-beta"])
+        # Search membership is independent of whether receipt times tie.
+        self.assertCountEqual(matched(query="_"), ["search-alpha", "search-beta"])
+        # Check newest-first ordering with distinct times, independent of wall time.
+        with connect(self.db_path) as db:
+            db.executemany("UPDATE ingestion_events SET received_at=? WHERE id=?", [
+                ("2026-01-01T00:00:00+00:00", alpha["id"]),
+                ("2026-01-01T00:00:01+00:00", beta["id"]),
+            ])
+        self.assertEqual(matched(query="_"), ["search-beta", "search-alpha"])
         # Search and status filter combine.
         self.assertEqual(matched(query="阿尔法", status="failed"), [])
 
@@ -398,6 +395,7 @@ class IngestionTests(unittest.TestCase):
             "🎬 斗破苍穹 (2017) 已更新\n"
             "🖥 画质：2160p\n"
             "📼 集数：第217集\n"
+            "💾 体积：1.32 GB\n"
             "👤 分享：热心网友\n\n"
             "🔎 TMDB：79481 https://www.themoviedb.org/tv/79481\n"
             "按钮链接：\n"
@@ -423,10 +421,11 @@ class IngestionTests(unittest.TestCase):
         self.assertEqual(event["status"], "imported")
         with connect(self.db_path) as db:
             media = db.execute("SELECT title, resource_kind, media_type FROM media_items").fetchall()
-            source = db.execute("SELECT season, episode FROM source_records").fetchone()
+            source = db.execute("SELECT season, episode, file_size FROM source_records").fetchone()
         self.assertEqual([(row["title"], row["resource_kind"]) for row in media], [("斗破苍穹", "media")])
         self.assertEqual(media[0]["media_type"], "tv")
         self.assertEqual((source["season"], source["episode"]), (1, 217))
+        self.assertEqual(source["file_size"], 1417339208)
 
     def test_lsp115_person_heading_owns_expanded_resources(self) -> None:
         expanded_source = "ed2k://|file|本田瞳合集.zip|40|DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD|/"
@@ -435,7 +434,7 @@ class IngestionTests(unittest.TestCase):
             "📚 代表作：代表作一 / 代表作二\n📎 查看资源 https://telegra.ph/hitomi-08-04"
         )
 
-        def expand(text, *, inherited_heading=None):
+        def expand(text, *, inherited_heading=None, progress=None):
             self.assertEqual(inherited_heading, "👤 本田瞳\n🎂 生日：1992-08-04\n🏠 出生地：Japan\n📚 代表作：代表作一 / 代表作二")
             return f"{text}\n{inherited_heading}\n{expanded_source}"
 

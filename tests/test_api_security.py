@@ -472,6 +472,73 @@ class CredentialScopeTests(ApiSecurityTestCase):
         self.assertIn("****", resource["url_masked"])
         self.assertNotIn("raw_text", resource)
 
+    def test_public_envelope_redacts_legacy_titles_fragments_and_ed2k(self):
+        digest = "A1" * 16
+        with sqlite3.connect(self.database) as db:
+            db.execute("""UPDATE media_items SET title='历史片名 提取码：MarkA',
+                          original_title='Old pwd: MarkB' WHERE id=1""")
+            db.execute("""UPDATE source_records SET url='https://115.com/s/MarkC?x=MarkD#code=MarkE',
+                          tags_json='["访问码 MarkF"]', raw_label='https://115.com/s/MarkG',
+                          last_check_error='?password%3DMarkH' WHERE id=1""")
+            db.execute("""INSERT INTO source_records
+                          (media_id,source_type,provider,source_key,raw_label,raw_text,url,ed2k_hash,created_at)
+                          VALUES (1,'ed2k','115','file','movie.mkv','raw',?,?,'x')""",
+                       (f"ed2k://|file|movie.mkv|100|{digest}|/", digest))
+        for include in ("true", "false"):
+            response = self.call("GET", "/api/media/tmdb/42/resources",
+                                 query={"include_links": include}, headers={"X-API-Key": PUBLIC_KEY})
+            self.assertEqual(response.status_code, 200)
+            self.assertNotIn("Mark", response.text)
+            self.assertNotIn(digest, response.text)
+            self.assertNotIn("ed2k_hash", response.text)
+            self.assertIn("历史片名", response.json()["media"]["title"])
+        admin = self.call("GET", "/api/resources/1/access", headers=admin_headers(TOKEN))
+        self.assertIn("#code=MarkE", admin.json()["url"])
+
+    def test_template_keys_never_enable_public_or_webhook_routes(self):
+        self.ingestion_config.unlink()
+        for key in ("change-this-to-a-long-random-key", "change-this-to-another-long-random-key"):
+            with mock.patch.dict(os.environ, MEDIA_API_KEY=key, INGESTION_API_KEY=key):
+                response = self.call("GET", "/api/media/tmdb/42/resources", headers={"X-API-Key": key})
+                self.assertEqual(response.status_code, 503)
+                response = self.call("GET", "/api/v1/ingestion/messages/missing",
+                                     headers={"Authorization": f"Bearer {key}"})
+                self.assertEqual(response.status_code, 503)
+                response = self.call("POST", "/api/v1/settings/ingestion",
+                                     headers=admin_headers(TOKEN), body={"api_key": key})
+                self.assertEqual(response.status_code, 400)
+                self.assertFalse(self.ingestion_config.exists())
+
+    def test_corrupt_managed_key_never_reactivates_environment_key(self):
+        path = "/api/v1/ingestion/messages/missing"
+        headers = {"Authorization": f"Bearer {WEBHOOK_KEY}"}
+        with mock.patch.dict(os.environ, INGESTION_API_KEY=WEBHOOK_KEY):
+            for value in ("{", "{}", '{"api_key":"tiny"}', '{"api_key":"change-this-to-a-long-random-key"}'):
+                self.ingestion_config.write_text(value)
+                with self.assertLogs("backend.ingestion_config", level="ERROR") as logs:
+                    self.assertEqual(self.call("GET", path, headers=headers).status_code, 503)
+                    status = self.call("GET", "/api/v1/settings/ingestion", headers=admin_headers(TOKEN))
+                self.assertFalse(status.json()["configured"])
+                self.assertNotIn(WEBHOOK_KEY, str(logs.output))
+            self.ingestion_config.unlink()
+            self.assertEqual(self.call("GET", path, headers=headers).status_code, 404)
+
+    def test_public_resources_require_type_only_for_ambiguous_tmdb_ids(self):
+        with sqlite3.connect(self.database) as db:
+            db.execute("""INSERT INTO media_items(title,normalized_title,media_type,tmdb_media_type,
+                          tmdb_id,tmdb_status,created_at,updated_at) VALUES('同号剧集','同号剧集','tv','tv',
+                          42,'matched','2026','2026')""")
+        url = "/api/media/tmdb/42/resources"
+        headers = {"X-API-Key": PUBLIC_KEY}
+        self.assertEqual(self.call("GET", url, headers=headers).status_code, 409)
+        self.assertEqual(self.call("GET", url, headers=headers, query={"media_type": "all"}).status_code, 422)
+        for kind, count in (("movie", 1), ("tv", 0)):
+            result = self.call("GET", url, headers=headers, query={"media_type": kind})
+            self.assertEqual(result.status_code, 200)
+            self.assertEqual(result.json()["media"]["tmdb_media_type"], kind)
+            self.assertEqual(len(result.json()["resources"]), count)
+            self.assertNotIn("secrt", result.text)
+
     def test_public_api_unknown_tmdb_id_is_404(self):
         response = self.call(
             "GET", "/api/media/tmdb/999/resources", headers={"X-API-Key": PUBLIC_KEY}
@@ -480,6 +547,22 @@ class CredentialScopeTests(ApiSecurityTestCase):
 
 
 class SensitiveResponseTests(ApiSecurityTestCase):
+    def test_explicit_refresh_overrides_cached_seasons_and_preserves_cache_on_failure(self):
+        from backend.tmdb import TmdbError
+        with sqlite3.connect(self.database) as db:
+            db.execute("""UPDATE media_items SET media_type='tv', tmdb_media_type='tv',
+                          seasons_json='[{"season":1,"episode_count":4}]' WHERE id=1""")
+        with mock.patch("backend.tmdb.TmdbClient") as client:
+            request_details = client.return_value.details
+            request_details.side_effect = [{"seasons": [{"season_number": 1, "episode_count": 10}]}, TmdbError("timeout")]
+            for status in (200, 502):
+                response = self.call("POST", "/api/media/1/seasons/refresh", headers=admin_headers(TOKEN))
+                self.assertEqual(response.status_code, status, response.text)
+                with sqlite3.connect(self.database) as db:
+                    cache = db.execute("SELECT seasons_json FROM media_items WHERE id=1").fetchone()[0]
+                self.assertEqual(json.loads(cache)[0]["episode_count"], 10)
+            self.assertEqual(request_details.call_args_list, [mock.call("tv", 42)] * 2)
+
     def test_resource_media_type_applies_to_list_and_group_endpoints(self):
         with sqlite3.connect(self.database) as db:
             db.execute("UPDATE source_records SET resource_class='person'")

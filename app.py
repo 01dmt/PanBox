@@ -53,7 +53,7 @@ def parser() -> argparse.ArgumentParser:
     commands = root.add_subparsers(dest="command", required=True)
 
     commands.add_parser("init", help="初始化数据库")
-    commands.add_parser("check-db", help="检查 SQLite 完整性、迁移、索引和 FTS 状态")
+    commands.add_parser("check-db", help="只读检查已有 SQLite 数据库的完整性、迁移、索引和 FTS 状态")
 
     import_command = commands.add_parser("import", help="导入一个或多个文本清单")
     import_command.add_argument("paths", nargs="+", help="文本文件路径")
@@ -174,7 +174,6 @@ def main() -> None:
         return
 
     if args.command == "check-db":
-        init_db(db_path)
         report = validate_database_integrity(db_path)
         import json
         print(json.dumps(report, ensure_ascii=False, indent=2))

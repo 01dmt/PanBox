@@ -160,11 +160,9 @@ TMDB 条目必须提供发行年份（电影）或首播年份（剧集）。缺
 
 通过 TMDB ID 查询本地已关联作品及其全部资源。必须配置 API Key，并建议只通过 HTTPS 反向代理公开。
 
-默认响应**脱敏**：只返回字段白名单、`url_masked`、`access_code_masked`、`has_access_code`，不返回 `raw_text`、`metadata_json`、导入路径或候选证据。确实需要分享链接的调用方显式追加 `include_links=true`，此时返回 `url` 与 `access_code`，服务端会记录一条不含密钥的审计日志。
+公共响应始终脱敏。只返回白名单字段、链接摘要 `url_masked`、`access_code_masked` 和 `has_access_code`，不返回原文、内部元数据、来源路径、候选证据、ED2K 哈希或完整链接。兼容参数 `include_links=true` 不改变权限。管理员可通过 `GET /api/resources/{resource_id}/access` 查看完整链接。
 
-```dotenv
-MEDIA_API_KEY=change-this-to-a-long-random-key
-```
+`MEDIA_API_KEY` 和 `INGESTION_API_KEY` 默认留空。需要启用相应接口时，分别生成独立随机值并写入本地配置。旧版模板中的示例值已禁用。
 
 请求：
 
@@ -178,11 +176,9 @@ X-API-Key: your-api-key
 ```sh
 curl -H 'X-API-Key: your-api-key' \
   'http://127.0.0.1:8088/api/media/tmdb/123/resources'
-
-# 需要完整分享链接时
-curl -H 'X-API-Key: your-api-key' \
-  'http://127.0.0.1:8088/api/media/tmdb/123/resources?include_links=true'
 ```
+
+电影和剧集的 TMDB 编号可以相同。可用 `?media_type=movie` 或 `?media_type=tv` 指定类型。省略时唯一命中仍返回作品，同号有歧义时返回 `409`。
 
 成功响应包含 `media`（作品及 TMDB 元数据，字段白名单）和 `resources`（来源记录，默认脱敏）。TMDB ID 不存在或本地没有对应作品时返回 `404`；未配置 Key 返回 `503`，Key 错误返回 `401`。当前接口为只读，不访问 TMDB 或 115，不检查分享实时有效性。
 

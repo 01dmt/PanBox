@@ -438,7 +438,7 @@ def enrich_media_share_sources(
     results = {"processed": 0, "enriched": 0, "unavailable": 0, "errors": 0, "removed": 0, "media_removed": 0}
     with connect(db_path) as connection:
         rows = connection.execute(
-            "SELECT id, url, metadata_json FROM source_records WHERE media_id = ? AND source_type = '115'",
+            "SELECT id, url, metadata_json, availability_status, last_checked_at FROM source_records WHERE media_id = ? AND source_type = '115'",
             (media_id,),
         ).fetchall()
 
@@ -469,7 +469,8 @@ def enrich_media_share_sources(
             if exc.risk_control:
                 raise
             if exc.errno in INVALID_SHARE_ERRNOS:
-                outcome = remove_cancelled_source(row["id"], row["url"], row["metadata_json"], db_path)
+                outcome = remove_cancelled_source(row["id"], row["url"], row["metadata_json"], db_path,
+                    probe_state=(row["availability_status"], row["last_checked_at"]))
                 results["removed"] += outcome["removed"]
                 results["media_removed"] += outcome["media_removed"]
                 continue

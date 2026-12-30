@@ -429,7 +429,20 @@ def get_resource_filters(db_path=None):
         providers=[r[0] for r in db.execute("SELECT DISTINCT CASE WHEN source_type='ed2k' THEN 'ed2k' ELSE provider END FROM source_records")]
         years=[r[0] for r in db.execute(COUNT_CTE+'SELECT DISTINCT year FROM resources WHERE year IS NOT NULL ORDER BY year DESC')]
         tags=[r[0] for r in db.execute("SELECT DISTINCT j.value FROM source_records s,json_each(CASE WHEN json_valid(s.tags_json) THEN s.tags_json ELSE '[]' END) j WHERE j.type='text' ORDER BY j.value")]
-        channels=[r[0] for r in db.execute("SELECT DISTINCT e.channel_name FROM ingestion_events e JOIN ingestion_links l ON l.ingestion_id=e.id JOIN source_records s ON s.source_key=l.source_key WHERE e.channel_name IS NOT NULL AND e.channel_name!='' ORDER BY e.channel_name")]
+        # Many links share a channel. Check for one live source per distinct
+        # name instead of fetching the full event for every link.
+        channels = [r[0] for r in db.execute("""
+            SELECT channels.channel_name FROM (
+                SELECT DISTINCT channel_name FROM ingestion_events
+                WHERE channel_name IS NOT NULL AND channel_name!=''
+            ) channels
+            WHERE EXISTS (
+                SELECT 1 FROM ingestion_events e
+                JOIN ingestion_links l ON l.ingestion_id=e.id
+                JOIN source_records s ON s.source_key=l.source_key
+                WHERE e.channel_name=channels.channel_name
+            )
+            ORDER BY channels.channel_name""")]
     result = {'providers':[provider_info(p) for p in sorted(providers)], 'resource_classes':RESOURCE_CLASSES,'availability':AVAILABILITY,
               'tmdb_statuses':TMDB_STATUSES,'years':years,'tags':tags,'channels':channels}
     _store_read_cache("resource_filters", path, token, result)

@@ -17,7 +17,6 @@ import hmac
 import logging
 import os
 import re
-import sqlite3
 import threading
 import time
 from collections import deque
@@ -55,9 +54,9 @@ from .api_models import (
     TmdbLinkRequest,
     TmdbSyncRequest,
 )
-from .ingestion_config import INGESTION_CONFIG_PATH, read_ingestion_key, save_ingestion_key
+from .ingestion_config import INGESTION_CONFIG_PATH, read_ingestion_key, save_ingestion_key, usable_api_key
 from .repository import (
-    delete_candidate, get_dashboard_overview, get_media, get_media_by_tmdb_id, get_media_filters, get_series, get_stats,
+    AmbiguousTmdbId, delete_candidate, get_dashboard_overview, get_media, get_media_by_tmdb_id, get_media_filters, get_series, get_stats,
     import_content, link_tmdb, list_imports, list_ingestion_records, list_media, list_series, unlink_tmdb,
     update_media_fields,
 )
@@ -69,7 +68,7 @@ from .resources import (
     list_resources,
     update_resource,
 )
-from .schema import ROOT_DIR, init_db, resolve_db_path
+from .schema import ROOT_DIR, database_health, init_db, resolve_db_path
 from .share115 import Share115Error
 from .share_audit import audit_status, pause_audit
 from .tmdb import TmdbClient, TmdbError, bulk_match, bulk_match_status, start_bulk_match, search_media
@@ -77,6 +76,36 @@ from .telegram_avatar import cache_channel_avatar, cached_channel_avatar, normal
 
 DIST_DIR = ROOT_DIR / "frontend" / "dist"
 logger = logging.getLogger(__name__)
+audit_logger = logging.getLogger("panbox.audit")
+
+
+def _omit_access_query(record: logging.LogRecord) -> bool:
+    # Both Uvicorn HTTP implementations pass (client, method, target, version, status).
+    # Strip before formatting so additional handlers cannot see query values either.
+    args = record.args
+    if not isinstance(args, tuple):
+        return True
+    if record.name == "uvicorn.access" and len(args) == 5 and isinstance(args[2], str):
+        record.args = (*args[:2], args[2].partition("?")[0], *args[3:])
+    # Uvicorn sends WebSocket upgrade results (including 403) to its error logger.
+    elif (record.name == "uvicorn.error" and len(args) in (2, 3)
+          and str(record.msg).startswith('%s - "WebSocket %s"') and isinstance(args[1], str)):
+        record.args = (args[0], args[1].partition("?")[0], *args[2:])
+    return True
+
+
+def _configure_http_logging() -> None:
+    # Applies to app.py, --legacy and the lazy ASGI entry point. Leave the
+    # root level alone: dependency logs can include full external URLs.
+    logging.getLogger("uvicorn.access").addFilter(_omit_access_query)
+    logging.getLogger("uvicorn.error").addFilter(_omit_access_query)
+    if not audit_logger.handlers:
+        handler = logging.StreamHandler()
+        handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s"))
+        audit_logger.addHandler(handler)
+    audit_logger.setLevel(logging.INFO)
+    audit_logger.propagate = False
+
 
 DEFAULT_MAX_BODY_BYTES = 8 * 1024 * 1024
 TRUTHY = {"1", "true", "yes", "on"}
@@ -263,6 +292,7 @@ def create_app(
     start_worker: bool = True,
     ingestion_config_path: Path | None = None,
 ) -> FastAPI:
+    _configure_http_logging()
     database = resolve_db_path(db_path)
     static_root = Path(static_dir).resolve() if static_dir else DIST_DIR.resolve()
     admin = admin_auth or AdminAuth.from_environment()
@@ -413,9 +443,9 @@ def create_app(
 
     def require_media_key(key: Optional[str]):
         expected = os.getenv("MEDIA_API_KEY", "")
-        if not expected:
+        if not usable_api_key(expected):
             raise HTTPException(503, "公共资源接口尚未配置 MEDIA_API_KEY。")
-        if not key or not hmac.compare_digest(str(key), expected):
+        if not key or not key.isascii() or not hmac.compare_digest(key, expected):
             raise HTTPException(401, "需要有效的 API Key。", headers={"WWW-Authenticate": "ApiKey"})
 
     def require_ingestion_key(authorization: Optional[str]):
@@ -423,7 +453,7 @@ def create_app(
         if not expected:
             raise HTTPException(503, "接收接口尚未配置 INGESTION_API_KEY。")
         provided = str(authorization or "")
-        if not hmac.compare_digest(provided, f"Bearer {expected}"):
+        if not provided.isascii() or not hmac.compare_digest(provided, f"Bearer {expected}"):
             raise HTTPException(401, "需要有效的接入凭据。")
 
     async def require_admin(request: Request) -> bool:
@@ -471,20 +501,8 @@ def create_app(
         of blocking the event loop while a large NAS database is checked.
         """
         queue = ingestion.task_queue_stats(database)
-        db_status = "ok"
-        db_details = {"quick_check": "unknown", "writable": False}
-        try:
-            with sqlite3.connect(database, timeout=1) as connection:
-                quick_check = connection.execute("PRAGMA quick_check(1)").fetchone()
-                db_details["quick_check"] = str(quick_check[0] if quick_check else "unknown")
-                connection.execute("BEGIN IMMEDIATE")
-                connection.execute("SELECT 1").fetchone()
-                connection.rollback()
-                db_details["writable"] = True
-        except Exception:
-            db_status = "error"
-        if db_details["quick_check"] != "ok" or not db_details["writable"]:
-            db_status = "error"
+        db_details = database_health(database)
+        db_status = "ok" if db_details["quick_check"] == "ok" and db_details["writable"] else "error"
         capacity = int(queue.get("capacity") or 0)
         pending = int(queue.get("pending") or 0)
         queue["saturation"] = round(pending / capacity, 4) if capacity else 0
@@ -525,8 +543,8 @@ def create_app(
     # ---------------------------------------------------------------- admin: settings
     @app.get("/api/v1/settings/ingestion", dependencies=admin_only)
     def ingestion_config():
-        _, source = read_ingestion_key(app.state.ingestion_config_path)
-        return {"configured": source != "none", "source": source}
+        key, source = read_ingestion_key(app.state.ingestion_config_path)
+        return {"configured": bool(key), "source": source}
 
     @app.post("/api/v1/settings/ingestion", dependencies=admin_only)
     def save_ingestion_config(payload: IngestionSettingsRequest):
@@ -667,7 +685,7 @@ def create_app(
         item = get_resource(resource_id, db())
         if not item:
             raise HTTPException(404, "资源来源不存在。")
-        logger.info("管理详情读取 resource_id=%s client=%s", resource_id, _client_host(request))
+        audit_logger.info("管理详情读取 resource_id=%s client=%s", resource_id, _client_host(request))
         return item
 
     @app.get("/api/resources/{resource_id}/access", dependencies=admin_only)
@@ -676,7 +694,7 @@ def create_app(
         access = get_resource_access(resource_id, db())
         if not access:
             raise HTTPException(404, "资源来源不存在。")
-        logger.info(
+        audit_logger.info(
             "管理接口返回完整分享链接 resource_id=%s client=%s", resource_id, _client_host(request)
         )
         return access
@@ -693,9 +711,9 @@ def create_app(
 
     @app.get("/api/media/{media_id}", dependencies=admin_only)
     def media_detail(media_id: int, request: Request):
-        logger.info("管理详情读取 media_id=%s client=%s", media_id, _client_host(request))
         item = get_media(media_id, db())
         if not item: raise HTTPException(404, "媒体记录不存在。")
+        audit_logger.info("管理详情读取 media_id=%s client=%s", media_id, _client_host(request))
         # GET 详情必须保持本地只读：季集缓存通过下面的显式管理操作刷新，
         # 避免打开页面时意外联网、写库或因 TMDB 暂时不可用而变慢。
         return admin_media_payload(item) if item else None
@@ -709,7 +727,7 @@ def create_app(
         if item.get("media_type") != "tv" or not item.get("tmdb_id"):
             raise HTTPException(409, "只有已匹配的剧集支持刷新季集信息。")
         from .tmdb import ensure_tmdb_seasons
-        if not ensure_tmdb_seasons(item, db()):
+        if not ensure_tmdb_seasons(item, db(), force=True):
             raise HTTPException(502, "季集信息暂时无法刷新，请稍后重试。")
         return admin_media_payload(get_media(media_id, db()))
 
@@ -800,7 +818,12 @@ def create_app(
     @app.post("/api/media/{media_id}/tmdb/link", dependencies=admin_only)
     def link(media_id: int, payload: TmdbLinkRequest):
         details = TmdbClient().details(payload.media_type, payload.tmdb_id)
-        return media_payload(link_tmdb(media_id, details, payload.confidence, payload.method, db()))
+        linked_id = link_tmdb(media_id, details, payload.confidence, payload.method, db())
+        if linked_id is None:
+            if not get_media(media_id, db()):
+                raise HTTPException(404, "媒体记录不存在。")
+            raise HTTPException(409, "作品状态已变化，请刷新后再操作。")
+        return media_payload(linked_id)
 
     @app.post("/api/media/{media_id}/tmdb/unlink", dependencies=admin_only)
     def unlink(media_id: int):
@@ -825,10 +848,14 @@ def create_app(
         tmdb_id: int,
         request: Request,
         include_links: bool = False,
+        media_type: Optional[str] = Query(None, pattern="^(movie|tv)$"),
         x_api_key: Optional[str] = Header(None),
     ):
         require_media_key(x_api_key)
-        item = get_media_by_tmdb_id(tmdb_id, db())
+        try:
+            item = get_media_by_tmdb_id(tmdb_id, db(), media_type=media_type)
+        except AmbiguousTmdbId as exc:
+            raise HTTPException(409, str(exc)) from exc
         if not item: raise HTTPException(404, "未找到对应 TMDB ID 的媒体或本地资源。")
         # ``include_links`` is retained as an ignored compatibility query
         # parameter so old callers receive a safe masked response instead of a

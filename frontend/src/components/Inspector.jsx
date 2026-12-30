@@ -21,6 +21,7 @@ import {
   formatBytes,
   formatDate,
   formatDateTime,
+  formatSeasonEpisode,
   maskedSource,
   posterUrl,
 } from "../lib/format";
@@ -70,18 +71,7 @@ function SourceRow({ source, readOnly = false, onHover }) {
     setCopied(true);
     window.setTimeout(() => setCopied(false), 1400);
   };
-  const seasonStart = source.season != null ? Number(source.season) : null;
-  const seasonEnd = source.season_end != null ? Number(source.season_end) : null;
-  const seasonLabel = seasonStart != null
-    ? `S${String(seasonStart).padStart(2, "0")}${seasonEnd > seasonStart ? `-S${String(seasonEnd).padStart(2, "0")}` : ""}`
-    : "";
-  // 区间资源（如 E01-E25）存于 metadata.episode_range，展示完整范围而不只是起始集。
-  const episodeRange = Array.isArray(metadata?.episode_range) && metadata.episode_range.length === 2 ? metadata.episode_range : null;
-  const episodeLabel = source.episode != null
-    ? episodeRange && Number(episodeRange[1]) > Number(source.episode)
-      ? `E${String(source.episode).padStart(2, "0")}-E${String(Number(episodeRange[1])).padStart(2, "0")}`
-      : `E${String(source.episode).padStart(2, "0")}`
-    : "";
+  const episodeLabel = formatSeasonEpisode(source, metadata?.episode_range);
   const isCloudShare = ["115", "123", "guangya"].includes(source.source_type);
 
   return (
@@ -96,7 +86,7 @@ function SourceRow({ source, readOnly = false, onHover }) {
         <span>
           {source.source_type}
           {source.file_size ? ` · ${formatBytes(source.file_size)}` : ""}
-          {source.season != null ? ` · ${seasonLabel}${source.episode != null ? episodeLabel : " · 整季"}` : ""}
+          {episodeLabel ? ` · ${episodeLabel}${source.episode == null ? " · 整季" : ""}` : ""}
         </span>
         <small>{isCloudShare ? maskedSource(source.url) : source.ed2k_hash}</small>
         <small className="source-origin" title={source.import_source_name || undefined}>

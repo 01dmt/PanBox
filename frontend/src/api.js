@@ -143,8 +143,8 @@ export function retryFailedIngestions(limit = 100) {
   return request("/api/ingestion/retry-failed", { method: "POST", body: JSON.stringify({ limit }) });
 }
 
-export function getMediaFilters() {
-  return request("/api/media/filters");
+export function getMediaFilters(signal) {
+  return request("/api/media/filters", { signal });
 }
 
 export function getMedia(params, signal) {

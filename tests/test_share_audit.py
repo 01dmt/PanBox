@@ -138,6 +138,18 @@ class ShareAuditTests(unittest.TestCase):
         self.assertNotIn("https://", audit_path(self.db).read_text())
         self.assertNotIn("queue", result)
 
+    def test_live_audit_wins_over_older_cached_failure(self):
+        from backend.share115 import cleanup_cancelled_shares
+        metadata = json.dumps({"share_snapshot": {"status": "error", "errno": INVALID_LINK_ERRNO}})
+        with connect(self.db) as db:
+            db.execute("UPDATE source_records SET metadata_json=?", (metadata,))
+        result = self.run_audit(self.client([None, None]))
+        self.assertEqual(result["available"], 2)
+        self.assertEqual(cleanup_cancelled_shares(self.db)["removed"], 0)
+        # A new explicit invalid response is still authoritative.
+        result = self.run_audit(self.client([Share115Error("cancelled", CANCELLED_ERRNO), None]))
+        self.assertEqual(result["removed"], 1)
+
     def test_imported_scope_skips_links_validated_during_ingestion(self):
         with connect(self.db) as db:
             source_key = db.execute("SELECT source_key FROM source_records ORDER BY id LIMIT 1").fetchone()[0]

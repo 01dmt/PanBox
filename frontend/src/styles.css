@@ -610,7 +610,6 @@ select:focus-visible {
 .media-card-meta { display: grid; gap: 4px; min-width: 0; padding: 8px 2px 0; }
 .media-card-meta strong { overflow: hidden; font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
 .media-card-meta > span { overflow: hidden; color: var(--muted); font-size: 10px; text-overflow: ellipsis; white-space: nowrap; }
-.resource-workspace-hidden { display: none !important; }
 .resource-library-layout { display: grid; grid-template-columns: minmax(0, 1fr) minmax(340px, 430px); gap: 18px; margin: 18px 24px 36px; align-items: start; }.resource-library { margin: 0; padding: 28px 30px 22px; background: var(--surface); border: 1px solid var(--line); border-radius: 14px; box-shadow: 0 10px 30px rgba(26,44,51,.06); }
 .resource-library-head { display: flex; align-items: flex-end; justify-content: space-between; gap: 20px; padding-bottom: 22px; border-bottom: 1px solid var(--line); }
 .resource-library-head h1 { margin: 0; font-size: 26px; letter-spacing: -.03em; }.resource-library-head p { margin: 7px 0 0; color: var(--muted); font-size: 13px; }

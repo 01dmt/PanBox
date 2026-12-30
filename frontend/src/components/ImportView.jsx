@@ -20,10 +20,10 @@ import {
   X,
 } from "lucide-react";
 import { getIngestionRecord, getIngestionRecords, importText, reprocessIgnoredIngestion, retryFailedIngestions, retryIngestionRecord } from "../api";
-import { formatDateTime, formatNumber } from "../lib/format";
+import { formatDateTime, formatNumber, SOURCE_LABELS } from "../lib/format";
+import { safeHttpUrl } from "../lib/links";
 import { useDialogFocus } from "../lib/a11y";
 
-const SOURCE_LABELS = { telegram: "Telegram", discord: "Discord", webhook: "Webhook" };
 const INGESTION_STATUS_LABELS = {
   imported: "已入库", duplicate: "重复", ignored: "已忽略", failed: "失败",
   pending_validation: "等待链接校验", queued: "排队中", rejected: "已拒绝",
@@ -60,15 +60,6 @@ function TelegramIcon({ size = 16 }) {
 
 function statusTone(status) {
   return STATUS_TONES[status] || "muted";
-}
-
-function safeHttpUrl(value) {
-  try {
-    const url = new URL(value);
-    return ["http:", "https:"].includes(url.protocol) ? url.href : "";
-  } catch {
-    return "";
-  }
 }
 
 function ChannelAvatar({ url, size = 38 }) {
@@ -241,12 +232,15 @@ export default function ImportView({ onImported, manualOpen, onCloseManual, init
       try {
         const record = await getIngestionRecord(recordId);
         const links = record.links || [];
-        if (links.some((link) => ["pending_validation", "queued"].includes(link.status))) continue;
+        if (["queued", "pending_validation"].includes(record.status)
+            || links.some((link) => ["pending_validation", "queued", "validated"].includes(link.status))) continue;
         setSelectedRecord((current) => (current && current.id === recordId ? record : current));
         refresh();
         const failed = links.filter((link) => ["invalid", "error"].includes(link.status));
         const imported = links.filter((link) => ["inserted", "validated"].includes(link.status));
-        if (failed.length) {
+        if (record.status === "failed" && record.error) {
+          showToast("error", record.error, 5200);
+        } else if (failed.length) {
           const reason = failed[0].validation_error || LINK_STATUS_LABELS[failed[0].status] || failed[0].status;
           showToast("error", `重新校验未通过：${failed.length} 条来源仍失败（${reason}）`, 5200);
         } else if (imported.length) {
@@ -270,13 +264,14 @@ export default function ImportView({ onImported, manualOpen, onCloseManual, init
     try {
       const nextResult = await retryIngestionRecord(recordId);
       const count = Number(nextResult.queued || 0);
-      setSelectedRecord(await getIngestionRecord(recordId));
+      const updated = await getIngestionRecord(recordId);
+      setSelectedRecord((current) => current?.id === recordId ? updated : current);
       refresh();
       if (!count) {
         showToast("success", "当前记录没有需要重新校验的来源");
         return;
       }
-      showToast("progress", `已提交 ${count} 条来源，正在重新校验…`, 2600);
+      showToast("progress", `已提交 ${count} 条记录，正在重新校验…`, 2600);
       await watchRetryOutcome(recordId);
     } catch (nextError) {
       showToast("error", `重试提交失败：${nextError.message}`, 5000);
@@ -573,7 +568,7 @@ export default function ImportView({ onImported, manualOpen, onCloseManual, init
                     <strong>识别来源</strong>
                     <span>{selectedRecord.links?.length || 0} 条链接</span>
                   </div>
-                  {selectedRecord.links?.some((link) => RETRYABLE_LINK_STATUSES.includes(link.status)) ? (
+                  {selectedRecord.retryable_pages || selectedRecord.links?.some((link) => RETRYABLE_LINK_STATUSES.includes(link.status)) ? (
                     <button type="button" className="button small" onClick={retryRecord} disabled={retryingRecord}>
                       {retryingRecord ? <LoaderCircle size={14} className="spin" /> : <RefreshCw size={14} />}
                       {retryingRecord ? "提交中…" : "重新校验并入库"}

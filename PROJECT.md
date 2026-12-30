@@ -39,10 +39,10 @@ PanBox 是本地优先的影视资料库，用于接收外部频道转发的资�
 | 层 | 选型与约束 |
 | --- | --- |
 | 后端 | Python、FastAPI、Uvicorn；`backend/server.py` 只是启动垫片，`--legacy` 也启动同一个受保护的 FastAPI 应用 |
-| 前端 | React 19、React Router 6（History 模式）、Vite 6、Lucide React；生产文件位于 `frontend/dist` |
+| 前端 | React 19、React Router 6（History 模式）、Vite 6（最低 6.4.6）、Lucide React；生产文件位于 `frontend/dist` |
 | 数据库 | SQLite，启用 WAL 和外键；默认路径 `data/media.db` |
 | 外部服务 | TMDB API、IMDb 公共检索、115 公开分享页、Telegram 公开频道预览页 |
-| 测试 | Python `unittest`；前端使用 Vite production build 验证 |
+| 测试 | Python `unittest`；前端使用 Node.js 内置测试和 Vite 生产构建验证 |
 | 运行模式 | 默认单 Uvicorn worker；入库处理在后台线程中执行，避免阻塞 202 接收响应 |
 | 部署 | 正式环境为 Unraid/NAS 上的 Docker Compose；镜像内多阶段构建前端，运行时使用非 root UID 1000 |
 
@@ -54,7 +54,7 @@ PanBox 是本地优先的影视资料库，用于接收外部频道转发的资�
 ./scripts/dev.sh                   # 后端 + Vite 开发服务
 ```
 
-`app.py` 负责加载根目录 `.env`、解析命令、初始化数据库并启动服务。除非明确需要兼容旧部署，不要使用 `--legacy`。
+`app.py` 负责加载根目录 `.env`、解析命令、初始化数据库并启动服务。`python3 app.py --db <数据库路径> check-db` 只读检查已有库，缺失或不完整时返回非零退出码。需要初始化或迁移时明确执行 `init`。除非明确需要兼容旧部署，不要使用 `--legacy`。
 
 正式环境运行在 Unraid NAS 的 Docker Compose 中：代码位于 `/mnt/user/appdata/panbox/app`，数据库与凭证位于 `/mnt/user/appdata/panbox/data`，容器名 `panbox`，对外端口 `8088`。`compose.yaml` 使用相对 `./data` 挂载，镜像只包含代码与前端构建产物，不包含数据库和 `.env`。根目录 `scripts/deploy-nas.sh` 负责同步代码、构建镜像并滚动重启；首次迁移、备份和回滚步骤见 [`docs/DEPLOY_NAS.md`](./docs/DEPLOY_NAS.md)。
 
@@ -62,9 +62,11 @@ PanBox 是本地优先的影视资料库，用于接收外部频道转发的资�
 
 后端依赖方向必须保持单向：HTTP/API 层 → 业务服务 → repository/schema；解析器、外部客户端和缓存模块不得反向依赖前端或 HTTP handler。数据库写入集中在 `repository.py`、`ingestion.py` 和对应业务模块，不在路由中拼接 SQL 业务逻辑。
 
-FastAPI 路由只在没有阻塞 I/O 时使用 `async def`；SQLite 查询、文件读取和外部 HTTP 调用使用同步 `def`（由 FastAPI 线程池执行），或显式 `run_in_threadpool`，避免慢查询阻塞事件循环。资源库的全局 summary 和筛选选项按数据库/WAL 版本缓存，写入后自动失效；新增列表筛选时优先复用 `COUNT_CTE` 等轻量查询，并用 `EXPLAIN QUERY PLAN` 验证索引，不把逐行相关子查询放进统计路径。资源库搜索不直接在 `source_records.raw_text` 上建 FTS：同一频道消息会被拆成大量来源行，原文重复可达 1GB 级；原文和事件正文按内容去重到 `search_texts`，再由 `source_text_map`/`event_text_map` 映射，长词使用 trigram FTS，短词（如两字中文）回退到去重后的 LIKE。元数据搜索值物化在 `source_records.search_text`，由 `metadata_json` 触发器维护。仪表盘和 `/api/stats` 的来源汇总（计数、体积、今日新增、类型占比）必须走覆盖索引 `idx_sources_stats`，最近入库、每日趋势和频道贡献走 `ingestion_events(received_at DESC)`：`source_records` 每行都带着完整原文（存量库约 30KB/行、表体 1.5GB），任何一次全表扫描在 NAS 上都是 5 秒级，并会因为仪表盘 30 秒自动刷新被反复触发。
+FastAPI 路由只在没有阻塞 I/O 时使用 `async def`；SQLite 查询、文件读取和外部 HTTP 调用使用同步 `def`（由 FastAPI 线程池执行），或显式 `run_in_threadpool`，避免慢查询阻塞事件循环。资源库的全局 summary 和筛选选项按数据库/WAL 版本缓存，写入后自动失效。分类计数、年份、标签及侧栏按作品统计来源时共用覆盖索引 `idx_sources_facets`。仅按分类分页时复用同一快照的分类总数，附加筛选或搜索后单独计算命中数，人物和合集仍按分组分页。新增列表筛选时优先复用 `COUNT_CTE` 等轻量查询，并用 `EXPLAIN QUERY PLAN` 验证索引，不把逐行相关子查询放进统计路径。资源库搜索不直接在 `source_records.raw_text` 上建 FTS：同一频道消息会被拆成大量来源行，原文重复可达 1GB 级；原文和事件正文按内容去重到 `search_texts`，再由 `source_text_map`/`event_text_map` 映射，长词使用 trigram FTS，短词（如两字中文）回退到去重后的 LIKE。元数据搜索值物化在 `source_records.search_text`，由 `metadata_json` 触发器维护。仪表盘和 `/api/stats` 的来源汇总（计数、体积、今日新增、类型占比）必须走覆盖索引 `idx_sources_stats`，最近入库、每日趋势和频道贡献走 `ingestion_events(received_at DESC)`：`source_records` 每行都带着完整原文（存量库约 30KB/行、表体 1.5GB），任何一次全表扫描在 NAS 上都是 5 秒级，并会因为仪表盘 30 秒自动刷新被反复触发。仪表盘按数据库及 WAL 版本、服务端本地日期和 30 秒时间段缓存，跨日后首次请求重新计算今日数据和昨日同期。
 
 人物和合集按分组分页时，保留 `resource_class=?` 等值条件，以便 SQLite 使用仅包含 `person` 和 `collection` 的部分覆盖索引 `idx_sources_group_headers`。SQLite 3.35 及以上通过 `AS MATERIALIZED` 让分组统计和网盘、标签汇总复用同一批筛选结果。列表只取分组所需字段，展开时按页读取来源详情。修改分组查询时用实际绑定参数验证默认列表及组合筛选的执行计划。
+
+资源库的频道选项使用 `idx_event_channels` 先按频道名去重，再为每个非空频道确认至少一条入库链接能关联到现存来源。保留原有的频道排序和无来源频道排除规则。
 
 ## 3. 目录职责
 
@@ -117,11 +119,13 @@ FastAPI 路由只在没有阻塞 I/O 时使用 `async def`；SQLite 查询、文
 
 - `media_items`：资源主记录、资源分类（影视/人物/系列）、年份、媒体类型、专属资料 JSON、TMDB 元数据和匹配状态。
 - `source_records`：115/123/光鸭分享或 ED2K 文件来源；来源可多对一关联作品。云盘来源使用包含访问码的完整 URL，ED2K 使用哈希幂等；剧集来源保存 `season`、`season_end` 和 `episode`，支持整季及跨季合集。
-- `ingestion_events`：外部消息接收记录，保存 `service`、`channel_id`、`channel_name`、`channel_username`、`message_id`、`message_url`、原文、处理状态和频道头像 URL。
+- `ingestion_events`：外部消息接收记录，保存 `service`、`channel_id`、`channel_name`、`channel_username`、`message_id`、`message_url`、原文、处理状态和频道头像 URL。字段 `auto_match` 保存接收时的匹配策略，旧记录默认启用。
+- `ingestion_pages`：资源页展开进度、下次重试时间及已提取的标题和来源行，不保存页面 HTML。
 - `ingestion_links`：一条入库消息提取出的每个来源及其校验/导入状态（`pending_validation`、`invalid`、`inserted`、`duplicate`、`error`）和退避重试信息。
 - `imports`：本地文本清单导入批次的总数、新增、重复和错误统计。
 - `tmdb_candidates`：候选的 TMDB ID、类型、评分、完整响应和 `_match_evidence`。
 - `imdb_lookups`：IMDb 辅助定位证据、失败原因和采用依据。
+- `media_merge_evidence`：合并时按原作品 ID 保留双方的候选、IMDb 核验和匹配方式，随保留作品迁移。
 
 唯一性规则：
 
@@ -158,9 +162,10 @@ FastAPI 路由只在没有阻塞 I/O 时使用 `async def`；SQLite 查询、文
 
 1. 校验 JSON、`event_id`、正文长度和接入 Key。
 2. 以 `service + event_id` 原子去重，成功接收返回 `202 queued`。
-3. 后台提取 115/123/光鸭/ED2K 来源，必要时仅访问消息中的 `telegra.ph` 资源页；115/123/光鸭来源先调用只读公开接口校验链接和访问码，只有校验通过的来源才写入作品和来源。同一事件处理中时重复的处理请求会被跳过（并发重跑不会把新来源误标为 `duplicate`）。明确失效或密码错误（业务码或明确业务文本，含“密码/提取码/失效/过期/不存在/已取消”类消息，即使措辞含“验证”）的来源拒绝写入但保留 `ingestion_links` 记录；暂时性网络、限流或验证码失败进入持久退避队列，连续约 7 天（168 次）真实尝试仍未通过转 `error` 停止自动重试。本地请求闸门的拒绝（风控暂停）不消耗重试次数。
-4. 更新事件为 `imported`、`duplicate`、`pending_validation`、`ignored` 或 `failed`。
-5. 尝试获取频道头像，再对涉及的媒体执行 TMDB 自动匹配。
+3. 后台提取 115/123/光鸭/ED2K 来源，必要时按白名单展开 `telegra.ph` 和 `files.catbox.moe` 的 HTTPS 资源页；115/123/光鸭来源先调用只读公开接口校验链接和访问码，只有校验通过的来源才写入作品和来源。同一事件处理中时重复的处理请求会被跳过（并发重跑不会把新来源误标为 `duplicate`）。明确失效或密码错误（业务码或明确业务文本，含“密码/提取码/失效/过期/不存在/已取消”类消息，即使措辞含“验证”）的来源拒绝写入但保留 `ingestion_links` 记录；暂时性网络、限流或验证码失败进入持久退避队列，连续约 7 天（168 次）真实尝试仍未通过转 `error` 停止自动重试。本地请求闸门的拒绝（风控暂停）不消耗重试次数。
+4. 资源页展开最多 12 页，最多嵌套两层，单页 512 KiB，每轮读取预算 2 MiB 和 20 秒。临时读取失败按页退避，最多尝试 8 次。部分来源已成功时仍记录未完成的页面，重启或手动重试时复用已完成页面及链接的进度。
+5. 更新事件为 `imported`、`duplicate`、`pending_validation`、`ignored` 或 `failed`。
+6. 根据接收时的配置对涉及的媒体执行 TMDB 自动匹配，并独立尝试获取频道头像。
 
 事件状态只表示接收和来源导入状态；影视识别状态看 `media_items.tmdb_status`：`pending`、`review`、`matched`、`not_found` 或 `error`。
 
@@ -170,7 +175,7 @@ FastAPI 路由只在没有阻塞 I/O 时使用 `async def`；SQLite 查询、文
 
 `app.py import-telegram <导出目录> --channel <用户名>` 把 Telegram 桌面版导出的频道记录逐条送入上面的入库链路，写入完整入库记录（频道、消息链接、原文），而不只是来源清单。
 
-- 事件 ID 为 `telegram:<频道ID>:<消息ID>:v1`，频道 ID 从既有入库记录复用，与 webhook 事件共用同一去重键；导入前再按 (service, 频道用户名, 消息 ID) 跳过已入库消息，但状态还是 `queued` 的半截记录（上次导入被打断）不算已入库，会重新送入链路补完。`--limit` 只统计本次真正处理的消息数，因此可以反复分批推进。
+- 事件 ID 为 `telegram:<频道ID>:<消息ID>:v1`，频道 ID 从既有入库记录复用，与 webhook 事件共用同一去重键；导入前再按 (service, 频道 ID, 消息 ID) 跳过已入库消息。指定用户名时不会按显示名猜测身份，用户名对应多个 ID 时需要显式指定频道 ID，但状态还是 `queued` 的半截记录（上次导入被打断）不算已入库，会重新送入链路补完。`--limit` 只统计本次真正处理的消息数，因此可以反复分批推进。
 - 解析层只保留 `.text` 正文：锚点按 `href` 还原（可见文字常是「点击查看」），空 `href` 的话题标签保留文字，图片占位、表情回应和转发时间戳不进正文；机器人按钮里入库用得上的资源页与直链链接补到正文末尾，广告链接不补。
 - 纯图片消息导出后没有正文，统计为「无正文」并跳过；既无直链也无资源页的消息保留为 `ignored` 记录。
 - 导入用有界线程池驱动同步模式的 `receive`（`background=False`），不会为每条消息各开一个线程；115 请求闸门仍按全局节奏生效，5 秒/次是风控保护线，不得为提速压低间隔或多进程并跑。`--no-tmdb` 让导入跳过 TMDB 自动匹配（作品留 `pending`），大批量导入后用 `app.py match` 统一补。大批量导入先 `--dry-run` 估算网络量，再分批执行，详见 `docs/TELEGRAM_EXPORT_IMPORT.md`。
@@ -235,7 +240,7 @@ FastAPI 路由只在没有阻塞 I/O 时使用 `async def`；SQLite 查询、文
 - 已停用 115 公开目录快照读取：抓取一个分享最多需要十余次请求，批量匹配会构成大规模访问并触发 115 风控。识别只使用消息中提取到的信息（标题、年份、季集标记、画质、文件名和原始正文）。
 - `Share115Client.fetch_snapshot`、`share115.enrich_media_share_sources` 与相关测试保留但不再接入入库、匹配和资源库流程；重新启用前必须评估 115 访问量并遵守请求闸门。
 - 入库时仍对每条 115/123/光鸭链接做一次只读有效性校验；资源库不再展示文件数量和目录预览。
-- 已经缓存的 `metadata_json.share_snapshot` 不再更新，也不参与识别；本地对已缓存失效分享的清理保留（不产生网络请求）。
+- 已经缓存的 `metadata_json.share_snapshot` 不再更新，也不参与识别；本地对已缓存失效分享的清理保留（不产生网络请求）。最新检查可用、检查中或无法确认快照时效时保留来源。
 - 只有明确业务码 `4100010` 或 `4100009` 才删除来源；访问码错误、验证码、限流和普通网络故障不得误删。
 - 全量检查通过 `python3 app.py check-shares` 执行，加 `--imported` 只检查批量导入（`app.py import`）的来源；访问保护触发后必须人工处理，不能连续重试绕过限制。
 
@@ -270,7 +275,8 @@ FastAPI 路由只在没有阻塞 I/O 时使用 `async def`；SQLite 查询、文
 
 | 方法 | 路径 | 作用 |
 | --- | --- | --- |
-| GET | `/api/health` | 健康检查 |
+| GET | `/api/health` | 部署就绪检查，须同时确认 `ok=true` 和 `database="ok"` |
+| GET | `/api/health/live` | 容器存活检查，不访问数据库 |
 | GET | `/api/stats` | 作品、来源和待匹配统计 |
 | GET | `/api/dashboard/overview` | 仪表盘只读聚合：今日/昨日同期、每日趋势、资料库匹配、来源构成、频道贡献和最近入库；`days=7..90`，默认 30 |
 | GET | `/api/media` | 本地作品检索和筛选；列表项附带候选数量与最高分候选 |
@@ -279,6 +285,7 @@ FastAPI 路由只在没有阻塞 I/O 时使用 `async def`；SQLite 查询、文
 | GET | `/api/series/{id}` | 系列详情：系列内的作品清单（含 TMDB 状态和来源数；前端页面已移除） |
 | GET | `/api/resources` | 来源列表，`resource_group=all/media/person/series/music/nsfw/other/unrecognized` 指定固定分类。`media_type=all/movie/tv` 按关联作品的影视类型筛选，口径与电影、剧集页一致，类型未知的来源仅在默认值 `all` 下保留。人物页可附加 `aggregate=person`，合集页可附加 `aggregate=series`。`include_resources=false` 只返回分组头，来源在点开分组后加载 |
 | GET | `/api/resources/group` | 读取单个分组详情；`group_id=`、`aggregate=person/series` 及与列表一致的筛选参数，省略 `page` 时兼容返回全部来源，传入 `page` 时按 `page_size` 分页（默认 50），分组统计仍覆盖全部命中来源 |
+| POST | `/api/media/{media_id}/seasons/refresh` | 强制刷新当前剧集的季集缓存，刷新失败保留原值，换绑或解绑时清除旧身份的缓存 |
 | POST | `/api/tmdb/sync` | 批量匹配待处理作品 |
 | POST/GET | `/api/tmdb/sync/background` | 启动或查询网页批量匹配任务；同一数据库同时只运行一个任务 |
 | GET | `/api/ingestion/records` | 入库记录和今日数量；`status=` 按事件状态筛选，`q=` 搜索频道/原文/链接/媒体 |
@@ -288,12 +295,12 @@ FastAPI 路由只在没有阻塞 I/O 时使用 `async def`；SQLite 查询、文
 | POST | `/api/v1/ingestion/messages` | 接收外部消息，需 Bearer Key |
 | GET | `/api/v1/ingestion/messages/{id}` | 查询单条接收记录，需 Bearer Key；只返回状态白名单，原文/链接属于管理接口 |
 | GET/POST | `/api/v1/settings/ingestion` | 读取或保存接入 Key；需管理令牌 |
-| GET | `/api/media/tmdb/{tmdb_id}/resources` | 只读资源查询，需 `X-API-Key`；默认脱敏，`include_links=true` 才返回完整链接 |
+| GET | `/api/media/tmdb/{tmdb_id}/resources` | 只读资源查询，需 `X-API-Key`，可传 `media_type=movie` 或 `tv`，省略且同号有歧义时返回 409。始终脱敏，兼容参数 `include_links=true` 不返回完整链接 |
 | GET | `/api/resources/{resource_id}/access` | 显式取出完整分享链接与提取码；需管理令牌并写审计日志 |
 
 `.env` 只保存本机凭证，不得提交或打印：
 
-入库恢复使用数据库目录下 `.ingestion-locks` 的共享文件锁协调服务和导入进程；该目录必须与数据库一起位于支持 `flock` 的共享本地文件系统，不能在进程运行期间删除。已校验但尚未入库的链接会继续处理；原文无法重新提取的链接退避并在达到重试上限后停止。
+入库恢复使用数据库目录下 `.ingestion-locks` 的共享文件锁协调服务和导入进程；该目录必须与数据库一起位于支持 `flock` 的共享本地文件系统，不能在进程运行期间删除。已校验但尚未入库的链接会继续处理；原文无法重新提取的链接和探测暂时失败的链接使用相同的指数退避，首次等待 30 秒，最长 1 小时。判定失效或耗尽重试次数后清空下次重试时间。
 
 ```dotenv
 TMDB_API_TOKEN=
@@ -316,10 +323,11 @@ MEDIA_DB_PATH=
 ./.venv/bin/python -m unittest discover -s tests -q
 ```
 
-前端生产构建：
+前端回归测试和生产构建：
 
 ```bash
 cd frontend
+npm test
 npm run build
 ```
 
@@ -328,7 +336,7 @@ npm run build
 ```bash
 ./.venv/bin/python -m compileall -q backend
 ./.venv/bin/python -m unittest discover -s tests -q
-cd frontend && npm run build
+(cd frontend && npm test && npm run build)
 git diff --check
 ```
 

@@ -37,7 +37,8 @@ rm data/admin-token && ./scripts/start.sh
 
 | 方法与路径 | 说明 |
 | --- | --- |
-| `GET /api/health` | 容器健康检查，只返回 `{"ok": true}` |
+| `GET /api/health` | 部署就绪检查，返回数据库、队列和外部服务配置状态。HTTP 200 时仍需检查 `ok` 和 `database` |
+| `GET /api/health/live` | 容器存活检查，只检查服务进程 |
 | `GET /api/channel-avatar/{username}` | 频道头像缓存图，不含内部字段 |
 | `GET /`、`GET /assets/*` 等静态路径 | 前端构建产物 |
 
@@ -45,7 +46,9 @@ rm data/admin-token && ./scripts/start.sh
 
 | 方法与路径 | 说明 |
 | --- | --- |
-| `GET /api/media/tmdb/{tmdb_id}/resources` | 只读；无论是否携带 `?include_links=true` 都只返回脱敏结果。完整链接/访问码不通过公共查询 Key 暴露 |
+| `GET /api/media/tmdb/{tmdb_id}/resources` | 可传 `media_type=movie` 或 `tv`，省略且同号有歧义时返回 409。无论是否携带 `?include_links=true` 都只返回脱敏结果。完整链接/访问码不通过公共查询 Key 暴露 |
+
+公共响应中的 `url_masked` 仅显示受支持的网盘域名及占位符，ED2K 仅显示协议及占位符，不返回文件哈希。公共查询与接入 Key 留空时相应接口停用，旧模板固定值也会被拒绝。
 
 ### 2.3 接入 Key（Webhook）
 
@@ -89,6 +92,8 @@ GET    /api/resources/{id}/access  GET    /api/openapi.json（仅 MEDIA_ENABLE_A
 | `GET /api/resources/{id}/access` | 返回 `url`、`access_code`、`can_open`；需要管理令牌，写审计日志 |
 
 列表、分组和公共接口只有 `url_masked`、`access_code_masked`、`has_access_code`。资源详情与作品详情保留一个完整 `url` 字段（管理界面的打开/复制需要，读取时记一条「管理详情读取」日志）；单独取提取码走这个 reveal 接口，它会额外记一条「返回完整分享链接」日志，两条日志都不写链接内容。
+
+默认启动时，`panbox.audit` 将操作类型、资源或作品 ID 和客户端地址写入标准错误流。Uvicorn 的 HTTP 访问日志和 WebSocket 握手日志省略查询参数。反向代理需单独配置日志字段，避免记录查询参数和认证请求头。
 
 ## 3. CORS、CSRF 与来源控制
 

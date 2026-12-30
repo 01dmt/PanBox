@@ -41,6 +41,7 @@ import { applyResourceResponse, isCurrentResource } from "./lib/resourceDetail";
 import { openOrCopyLink } from "./lib/links";
 import {
   RESOURCE_DEFAULTS,
+  currentSearch,
   defaultMediaFilters,
   isCatalogView,
   readMediaFilters,
@@ -97,15 +98,17 @@ export default function App() {
   const filters = useMemo(() => readMediaFilters(new URLSearchParams(mediaFilterKey), view), [mediaFilterKey, view]);
   const resourceFilters = useMemo(() => readResourceFilters(new URLSearchParams(resourceFilterKey)), [resourceFilterKey]);
   const search = searchParams.get("q") ?? "";
-  const [debouncedSearch, setDebouncedSearch] = useState(search);
+  const [settled, setSettled] = useState({ view, search });
+  const debouncedSearch = currentSearch(view, search, settled);
   useEffect(() => {
-    if (!search) {
-      setDebouncedSearch("");
-      return undefined;
+    if (settled.view === view && settled.search === search) return;
+    if (!search || settled.view !== view) {
+      setSettled({ view, search });
+      return;
     }
-    const timer = window.setTimeout(() => setDebouncedSearch(search), 250);
+    const timer = window.setTimeout(() => setSettled({ view, search }), 250);
     return () => window.clearTimeout(timer);
-  }, [search]);
+  }, [search, settled, view]);
   const mediaParam = readSelectionId(searchParams, "media");
   const resourceParam = readSelectionId(searchParams, "resource");
   const selectedGroupId = searchParams.get("group_id") || null;
@@ -205,12 +208,24 @@ export default function App() {
     };
   }, [debouncedSearch, filters, view]);
 
-  const loadSummary = useCallback(async () => {
-    const [nextStats, nextConfig, nextOptions] = await Promise.all([getStats(), getConfig(), getMediaFilters()]);
+  const loadSummary = useCallback(async ({ refreshFilters = true } = {}) => {
+    const [nextStats, nextConfig, nextOptions] = await Promise.all([
+      getStats(), getConfig(), refreshFilters ? getMediaFilters() : null,
+    ]);
     setStats(nextStats);
     setConfig(nextConfig);
-    setFilterOptions(nextOptions);
+    if (refreshFilters) setFilterOptions(nextOptions);
   }, []);
+
+  const needsMediaFilters = DATA_VIEWS.has(view) && view !== "resources";
+  useEffect(() => {
+    if (!needsMediaFilters || filterOptions) return;
+    const controller = new AbortController();
+    getMediaFilters(controller.signal)
+      .then((options) => { if (!controller.signal.aborted) setFilterOptions(options); })
+      .catch((err) => { if (!controller.signal.aborted) setError(err.message); });
+    return () => controller.abort();
+  }, [filterOptions, needsMediaFilters]);
 
   const loadResourceOptions = useCallback(async () => {
     const nextOptions = await getResourceFilters();
@@ -323,7 +338,7 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    loadSummary().catch((nextError) => setError(nextError.message));
+    loadSummary({ refreshFilters: false }).catch((nextError) => setError(nextError.message));
   }, [loadSummary]);
 
   useEffect(() => {
@@ -987,50 +1002,51 @@ export default function App() {
                   />
                 </div>
               </>
-            ) : null}
-            <div className={`workspace-grid ${view === "resources" ? "resource-workspace-hidden" : ""}`}>
-              <main className={`library-panel ${view === "resources" ? "resource-library-hidden" : ""}`}>
-                <FilterToolbar
-                  view={view}
-                  filters={filters}
-                  options={filterOptions}
-                  search={search}
-                  loading={loading}
-                  total={pageData.total}
-                  onChange={changeFilters}
-                  onReset={clearFilters}
-                  onClearSearch={() => handleSearch("")}
-                  onRefresh={() => refreshAfterChange().catch((nextError) => setError(nextError.message))}
+            ) : (
+              <div className="workspace-grid">
+                <main className="library-panel">
+                  <FilterToolbar
+                    view={view}
+                    filters={filters}
+                    options={filterOptions}
+                    search={search}
+                    loading={loading}
+                    total={pageData.total}
+                    onChange={changeFilters}
+                    onReset={clearFilters}
+                    onClearSearch={() => handleSearch("")}
+                    onRefresh={() => refreshAfterChange().catch((nextError) => setError(nextError.message))}
+                  />
+                  <MediaTable
+                    items={pageData.items}
+                    loading={loading}
+                    selectedId={selectedId}
+                    onSelect={selectItem}
+                    page={pageData.page}
+                    pages={pageData.pages}
+                    total={pageData.total}
+                    pageSize={filters.pageSize}
+                    scrollKey={effectiveParams}
+                    onPageChange={(page) => changeFilters({ page })}
+                    onPageSizeChange={(pageSize) => changeFilters({ pageSize })}
+                    onClearFilters={clearFilters}
+                  />
+                </main>
+                <Inspector
+                  item={selectedItem}
+                  sourceIds={pageData.items.find((item) => item.id === selectedId)?.matched_source_ids}
+                  loading={detailLoading}
+                  tmdbConfigured={Boolean(config?.tmdb_configured)}
+                  mobileOpen={mobileInspectorOpen}
+                  onClose={() => setMobileInspectorOpen(false)}
+                  onSearch={handleSearchCandidates}
+                  onLink={handleLink}
+                  onReject={handleReject}
+                  onUnlink={handleUnlink}
+                  onUpdate={handleUpdate}
                 />
-                <MediaTable
-                  items={pageData.items}
-                  loading={loading}
-                  selectedId={selectedId}
-                  onSelect={selectItem}
-                  page={pageData.page}
-                  pages={pageData.pages}
-                  total={pageData.total}
-                  pageSize={filters.pageSize}
-                  scrollKey={effectiveParams}
-                  onPageChange={(page) => changeFilters({ page })}
-                  onPageSizeChange={(pageSize) => changeFilters({ pageSize })}
-                  onClearFilters={clearFilters}
-                />
-              </main>
-              <Inspector
-                item={selectedItem}
-                sourceIds={pageData.items.find((item) => item.id === selectedId)?.matched_source_ids}
-                loading={detailLoading}
-                tmdbConfigured={Boolean(config?.tmdb_configured)}
-                mobileOpen={mobileInspectorOpen}
-                onClose={() => setMobileInspectorOpen(false)}
-                onSearch={handleSearchCandidates}
-                onLink={handleLink}
-                onReject={handleReject}
-                onUnlink={handleUnlink}
-                onUpdate={handleUpdate}
-              />
-            </div>
+              </div>
+            )}
           </>
         ) : null}
 

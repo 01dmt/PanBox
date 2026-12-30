@@ -257,10 +257,12 @@ def apply_strong_type_evidence(
             media_id = evidence["id"]
             now = datetime.now(timezone.utc).isoformat()
             if not dry_run:
-                connection.execute(
-                    "UPDATE media_items SET media_type = ?, updated_at = ? WHERE id = ?",
+                if not connection.execute(
+                    "UPDATE media_items SET media_type = ?, updated_at = ? WHERE id = ?"
+                    " AND tmdb_id IS NULL AND tmdb_status!='matched'",
                     (evidence["type"], now, media_id),
-                )
+                ).rowcount:
+                    continue
                 if evidence["type"] == "movie":
                     # Only this function's strong evidence path reaches here;
                     # the old synthetic season fields are not real episode evidence.
@@ -358,10 +360,14 @@ def backfill_legacy_movie_types(
             if dry_run:
                 continue
             now = datetime.now(timezone.utc).isoformat()
-            connection.execute(
-                "UPDATE media_items SET media_type = 'movie', updated_at = ? WHERE id = ? AND media_type = 'tv'",
+            if not connection.execute(
+                "UPDATE media_items SET media_type = 'movie', updated_at = ? WHERE id = ? AND media_type = 'tv'"
+                " AND tmdb_id IS NULL AND tmdb_status!='matched'",
                 (now, media_id),
-            )
+            ).rowcount:
+                changes.pop()
+                skipped += 1
+                continue
             # Only synthetic season fields are removed; a real episode/season
             # would have made classify_media return strong TV and be skipped.
             connection.execute(
