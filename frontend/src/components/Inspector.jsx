@@ -437,7 +437,7 @@ export default function Inspector({
   sourceIds,
   loading,
   tmdbConfigured,
-  mobileOpen,
+  mobileOpen: drawerRequested,
   onClose,
   onSearch,
   onLink,
@@ -453,7 +453,9 @@ export default function Inspector({
   const scrollRef = useRef(null);
   const dialogRef = useRef(null);
 
-  useDialogFocus({ open: Boolean(mobileOpen), dialogRef, onClose });
+  // 详情为空时只渲染占位栏，不能继续锁住列表和导航。
+  const mobileOpen = Boolean(drawerRequested && (item || loading));
+  useDialogFocus({ open: mobileOpen, dialogRef, onClose });
 
   useLayoutEffect(() => {
     scrollRef.current?.scrollTo({ top: 0, left: 0 });
@@ -487,7 +489,7 @@ export default function Inspector({
     );
   }
 
-  return (
+  const panel = (
     <aside
       ref={dialogRef}
       className={`inspector ${mobileOpen ? "mobile-open" : ""}`}
@@ -676,5 +678,17 @@ export default function Inspector({
         </div>
       ) : null}
     </aside>
+  );
+
+  if (readOnly) return panel;
+  return (
+    <div
+      className={mobileOpen ? "inspector-backdrop" : "inspector-panel"}
+      data-modal-overlay
+      role="presentation"
+      onClick={(event) => { if (mobileOpen && event.target === event.currentTarget) onClose(); }}
+    >
+      {panel}
+    </div>
   );
 }

@@ -132,11 +132,13 @@ export default function ImportView({ onImported, manualOpen, onCloseManual, init
   const recordsAbortRef = useRef(null);
   const detailAbortRef = useRef(null);
 
-  useDialogFocus({
-    open: Boolean(selectedRecord),
-    dialogRef: recordDialogRef,
-    onClose: () => setSelectedRecord(null),
-  });
+  const recordOpen = detailLoading || Boolean(selectedRecord);
+  const closeRecord = () => {
+    detailAbortRef.current?.abort();
+    setDetailLoading(false);
+    setSelectedRecord(null);
+  };
+  useDialogFocus({ open: recordOpen, dialogRef: recordDialogRef, onClose: closeRecord });
   useDialogFocus({
     open: manualOpen,
     dialogRef: manualDialogRef,
@@ -309,9 +311,10 @@ export default function ImportView({ onImported, manualOpen, onCloseManual, init
     setDetailLoading(true);
     setCopied(false);
     try {
-      setSelectedRecord(await getIngestionRecord(record.id, controller.signal));
+      const detail = await getIngestionRecord(record.id, controller.signal);
+      if (!controller.signal.aborted) setSelectedRecord(detail);
     } catch (nextError) {
-      if (nextError?.name !== "AbortError") showToast("error", `加载消息明细失败：${nextError.message}`, 5000);
+      if (!controller.signal.aborted) showToast("error", `加载消息明细失败：${nextError.message}`, 5000);
     } finally {
       if (!controller.signal.aborted) setDetailLoading(false);
     }
@@ -508,19 +511,13 @@ export default function ImportView({ onImported, manualOpen, onCloseManual, init
         </section>
       </div>
 
-      {detailLoading ? (
-        <div className="record-detail-backdrop" data-modal-overlay role="presentation">
-          <section ref={recordDialogRef} className="record-detail-modal record-detail-loading" role="dialog" aria-modal="true" aria-label="加载消息明细" tabIndex={-1}>
-            <LoaderCircle size={24} className="spin" />正在加载消息明细
-          </section>
-        </div>
-      ) : null}
-
-      {selectedRecord ? (
-        <div className="record-detail-backdrop" data-modal-overlay role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setSelectedRecord(null); }}>
-          <section ref={recordDialogRef} className="record-detail-modal" role="dialog" aria-modal="true" aria-labelledby="record-detail-title" tabIndex={-1}>
+      {recordOpen ? (
+        <div className="record-detail-backdrop" data-modal-overlay role="presentation" onClick={(event) => { if (event.target === event.currentTarget) closeRecord(); }}>
+          <section ref={recordDialogRef} className={`record-detail-modal${detailLoading ? " record-detail-loading" : ""}`} role="dialog" aria-modal="true" aria-labelledby="record-detail-title" tabIndex={-1}>
             <header className="record-detail-head">
-              <div className="record-detail-heading">
+              {detailLoading ? (
+                <h2 id="record-detail-title" role="status"><LoaderCircle size={18} className="spin" />正在加载消息明细</h2>
+              ) : <div className="record-detail-heading">
                 <ChannelAvatar url={selectedRecord.channel_avatar_url} size={48} />
                 <div className="record-detail-title">
                   <span className="record-detail-eyebrow">Ingestion detail</span>
@@ -538,17 +535,17 @@ export default function ImportView({ onImported, manualOpen, onCloseManual, init
                     )}
                   </div>
                 </div>
-              </div>
+              </div>}
               <div className="record-detail-head-actions">
-                <span className={`ingestion-status ingestion-status--${statusTone(selectedRecord.status)}`}>
+                {selectedRecord ? <span className={`ingestion-status ingestion-status--${statusTone(selectedRecord.status)}`}>
                   <i aria-hidden="true" />
                   {INGESTION_STATUS_LABELS[selectedRecord.status] || selectedRecord.status}
-                </span>
-                <button type="button" className="icon-only" onClick={() => setSelectedRecord(null)} aria-label="关闭消息明细"><X size={17} /></button>
+                </span> : null}
+                <button type="button" className="icon-only" onClick={closeRecord} aria-label="关闭消息明细"><X size={17} /></button>
               </div>
             </header>
 
-            <div className="record-detail-body">
+            {selectedRecord ? <div className="record-detail-body">
               {selectedRecord.error ? (
                 <div className="record-detail-reason" role="status">
                   <X size={14} />
@@ -606,7 +603,7 @@ export default function ImportView({ onImported, manualOpen, onCloseManual, init
                 <summary>查看接收 JSON</summary>
                 <pre>{JSON.stringify(selectedRecord.raw_json, null, 2)}</pre>
               </details>
-            </div>
+            </div> : null}
           </section>
         </div>
       ) : null}

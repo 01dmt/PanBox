@@ -37,6 +37,7 @@ import Re0PosterGrid from "./components/Re0PosterGrid";
 import Re0MovieDetail from "./components/Re0MovieDetail";
 import ResourceLibrary, { PersonResources, ResourceDetail } from "./components/ResourceLibrary";
 import ResourceFilterToolbar from "./components/ResourceFilterToolbar";
+import { isCurrentResource } from "./lib/resourceDetail";
 import { openOrCopyLink } from "./lib/links";
 import {
   RESOURCE_DEFAULTS,
@@ -51,6 +52,8 @@ import {
 
 
 const DATA_VIEWS = new Set(["library", "movies", "tv", "resources", "pending", "duplicates"]);
+// 与 styles.css 中 .inspector 从常驻侧栏变为抽屉的断点保持一致。
+const INSPECTOR_DRAWER_QUERY = "(max-width: 1180px)";
 
 const VIEW_PATHS = Object.freeze({
   dashboard: "/dashboard",
@@ -137,7 +140,9 @@ export default function App() {
   });
   const [loading, setLoading] = useState(true);
   const [detailLoading, setDetailLoading] = useState(false);
-  const [resourceDetailLoading, setResourceDetailLoading] = useState(false);
+  const [mediaDetailRetry, setMediaDetailRetry] = useState(0);
+  const [resourceDetailError, setResourceDetailError] = useState(null);
+  const [resourceDetailRetry, setResourceDetailRetry] = useState(0);
   const [checkingResourceId, setCheckingResourceId] = useState(null);
   const [syncing, setSyncing] = useState(false);
   const [mobileInspectorOpen, setMobileInspectorOpen] = useState(false);
@@ -358,6 +363,7 @@ export default function App() {
   useEffect(() => {
     if (!selectedId || !DATA_VIEWS.has(view) || view === "resources" || isCatalogView(view)) {
       setSelectedItem(null);
+      setDetailLoading(false);
       return undefined;
     }
     let active = true;
@@ -369,7 +375,9 @@ export default function App() {
         if (active) setSelectedItem(item);
       })
       .catch((nextError) => {
-        if (active && nextError.name !== "AbortError") setError(nextError.message);
+        if (!active || nextError.name === "AbortError") return;
+        setMobileInspectorOpen(false);
+        setError(nextError.message);
       })
       .finally(() => {
         if (active) setDetailLoading(false);
@@ -378,23 +386,25 @@ export default function App() {
       active = false;
       controller.abort();
     };
-  }, [selectedId, view]);
+  }, [mediaDetailRetry, selectedId, view]);
 
   useEffect(() => {
-    if (!resourceParam || view !== "resources") {
-      setSelectedResource(null);
-      return undefined;
-    }
-    let active = true;
-    const controller = new AbortController();
     setSelectedResource(null);
-    setResourceDetailLoading(true);
+    setResourceDetailError(null);
+    if (!resourceParam || view !== "resources") return;
+    const controller = new AbortController();
     getResourceDetail(resourceParam, controller.signal)
-      .then((item) => { if (active) setSelectedResource(item); })
-      .catch((nextError) => { if (active && nextError.name !== "AbortError") setError(nextError.message); })
-      .finally(() => { if (active) setResourceDetailLoading(false); });
-    return () => { active = false; controller.abort(); };
-  }, [resourceParam, view]);
+      .then((item) => {
+        if (controller.signal.aborted) return;
+        if (!isCurrentResource(item, resourceParam)) throw new Error("未找到所选资源。");
+        setSelectedResource(item);
+      })
+      .catch((nextError) => {
+        if (controller.signal.aborted) return;
+        setResourceDetailError({ id: resourceParam, message: nextError.message || "请稍后重试。" });
+      });
+    return () => controller.abort();
+  }, [resourceParam, resourceDetailRetry, view]);
 
   const closeDetails = useCallback(() => {
     setMobileInspectorOpen(false);
@@ -697,12 +707,22 @@ export default function App() {
   }, [replaceParams]);
 
   const selectItem = useCallback((mediaId) => {
-    replaceParams((current) => {
-      current.set("media", String(mediaId));
-      return current;
-    }, { replace: false });
-    setMobileInspectorOpen(true);
-  }, [replaceParams]);
+    // 失败后重选同一条时 URL 中的作品 ID 不变，仍需重新请求。
+    if (mediaId === selectedId && !selectedItem && !detailLoading) {
+      setMediaDetailRetry((attempt) => attempt + 1);
+    }
+    setError("");
+    openMediaDetail(mediaId);
+    setMobileInspectorOpen(window.matchMedia(INSPECTOR_DRAWER_QUERY).matches);
+  }, [detailLoading, openMediaDetail, selectedId, selectedItem]);
+
+  useEffect(() => {
+    if (!mobileInspectorOpen || view === "resources") return;
+    const layout = window.matchMedia(INSPECTOR_DRAWER_QUERY);
+    const closeDrawer = () => setMobileInspectorOpen(false);
+    layout.addEventListener("change", closeDrawer);
+    return () => layout.removeEventListener("change", closeDrawer);
+  }, [mobileInspectorOpen, view]);
 
   const selectResource = useCallback((resourceId) => {
     replaceParams((current) => {
@@ -911,8 +931,10 @@ export default function App() {
                     />
                   )}
                   <ResourceDetail
-                    item={selectedResource}
-                    loading={resourceDetailLoading}
+                    key={selectedResourceId}
+                    item={isCurrentResource(selectedResource, selectedResourceId) ? selectedResource : null}
+                    loadError={resourceDetailError?.id === selectedResourceId ? resourceDetailError.message : ""}
+                    onRetry={() => setResourceDetailRetry((attempt) => attempt + 1)}
                     onClose={() => {
                       closeResourceDetail();
                       setMobileInspectorOpen(false);

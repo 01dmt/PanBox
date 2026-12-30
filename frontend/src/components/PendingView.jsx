@@ -474,8 +474,6 @@ export default function PendingView({
           onUpdate={onUpdate}
         />
       </div>
-
-      {mobileInspectorOpen ? <div className="pending-drawer-backdrop" onClick={onCloseInspector} aria-hidden="true" /> : null}
     </main>
   );
 }

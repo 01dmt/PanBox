@@ -829,7 +829,8 @@ function RevealCodeButton({ resourceId }) {
 
 export function ResourceDetail({
   item,
-  loading,
+  loadError,
+  onRetry,
   onClose,
   onAction,
   onCheck,
@@ -875,53 +876,61 @@ export function ResourceDetail({
         tabIndex={-1}
         onClick={(e) => e.stopPropagation()}
       >
-        {loading || !item ? (
-          <div className="resource-detail-loading">
-            <LoaderCircle size={22} className="spin" />
-            <span>正在载入来源详情...</span>
+        <header className="resource-modal-head">
+          {item ? (
+            <div className="resource-modal-title-box">
+              <div className="resource-modal-badge-row">
+                <span className="resource-modal-id">来源编号 #{item.id}</span>
+                <span className="resource-class-badge">
+                  {CLASS_LABELS[item.resource_class] || "其他"}
+                </span>
+                {item.tmdb_status === "matched" ? (
+                  <span className="resource-tmdb-link">
+                    TMDB #{item.tmdb_id}
+                    {item.media_id && onViewMedia && (
+                      <button
+                        type="button"
+                        className="resource-view-media-btn"
+                        onClick={() => onViewMedia(item.media_id)}
+                      >
+                        在影视库查看 →
+                      </button>
+                    )}
+                  </span>
+                ) : (
+                  <span className="resource-tmdb-unmatched">
+                    {TMDB_LABELS[item.tmdb_status] || "未识别"}
+                  </span>
+                )}
+              </div>
+              <h2 id="resource-modal-title" title={item.title}>
+                {item.title || "未命名资源"}
+              </h2>
+            </div>
+          ) : (
+            <h2 id="resource-modal-title">资源详情</h2>
+          )}
+          <button type="button" className="icon-only resource-modal-close" onClick={onClose} aria-label="关闭详情弹窗">
+            <X size={18} />
+          </button>
+        </header>
+        {loadError ? (
+          <div className="resource-detail-error" role="alert">
+            <strong>资源详情加载失败</strong>
+            <span>{loadError}</span>
+            <button type="button" className="re0-btn re0-btn-primary" onClick={() => {
+              dialogRef.current?.focus();
+              onRetry();
+            }}>
+              <RefreshCw size={14} />重试
+            </button>
+          </div>
+        ) : !item ? (
+          <div className="resource-detail-loading" role="status">
+            <LoaderCircle size={20} className="spin" />正在载入来源详情…
           </div>
         ) : (
           <>
-            <header className="resource-modal-head">
-              <div className="resource-modal-title-box">
-                <div className="resource-modal-badge-row">
-                  <span className="resource-modal-id">来源编号 #{item.id}</span>
-                  <span className="resource-class-badge">
-                    {CLASS_LABELS[item.resource_class] || "其他"}
-                  </span>
-                  {item.tmdb_status === "matched" ? (
-                    <span className="resource-tmdb-link">
-                      TMDB #{item.tmdb_id}
-                      {item.media_id && onViewMedia && (
-                        <button
-                          type="button"
-                          className="resource-view-media-btn"
-                          onClick={() => onViewMedia(item.media_id)}
-                        >
-                          在影视库查看 →
-                        </button>
-                      )}
-                    </span>
-                  ) : (
-                    <span className="resource-tmdb-unmatched">
-                      {TMDB_LABELS[item.tmdb_status] || "未识别"}
-                    </span>
-                  )}
-                </div>
-                <h2 id="resource-modal-title" title={item.title}>
-                  {item.title || "未命名资源"}
-                </h2>
-              </div>
-              <button
-                type="button"
-                className="icon-only resource-modal-close"
-                onClick={onClose}
-                aria-label="关闭详情弹窗"
-              >
-                <X size={18} />
-              </button>
-            </header>
-
             <div className="resource-modal-body">
               {/* Left Column: Actions, Share Info, Attributes & Related Sources */}
               <div className="resource-modal-col resource-modal-col-left">

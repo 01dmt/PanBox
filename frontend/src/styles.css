@@ -794,6 +794,9 @@ select:focus-visible {
   justify-self: end;
 }
 
+.inspector-panel,
+.inspector-backdrop { display: contents; }
+
 .inspector {
   display: flex;
   flex-direction: column;
@@ -1939,15 +1942,6 @@ select:focus-visible {
   box-shadow: var(--shadow);
 }
 
-.record-detail-loading {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  width: min(320px, 100%);
-  color: var(--muted);
-  font-size: 12px;
-}
-
 .record-detail-head,
 .record-detail-label {
   display: flex;
@@ -2335,6 +2329,15 @@ select:focus-visible {
 @media (max-width: 1180px) {
   .workspace-grid {
     grid-template-columns: minmax(0, 1fr);
+  }
+
+  .inspector-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 60;
+    display: block;
+    background: rgba(4, 4, 8, .5);
+    backdrop-filter: blur(2px);
   }
 
   .inspector {
@@ -4299,6 +4302,9 @@ select:focus-visible {
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
   }
+
+  /* 抽屉打开时关闭按钮须立即可聚焦，避免继承的 visibility 延迟生效。 */
+  .inspector, .inspector * { transition: none !important; }
 }
 .resource-detail { position: sticky; top: 18px; max-height: calc(100vh - 36px); overflow: auto; padding: 24px; background: var(--surface); border: 1px solid var(--line); border-radius: 14px; box-shadow: 0 10px 30px rgba(26,44,51,.06); }
 .resource-detail > header { display:flex; justify-content:space-between; gap:14px; padding-bottom:16px; border-bottom:1px solid var(--line); }
@@ -5432,6 +5438,24 @@ select:focus-visible {
   background: color-mix(in srgb, var(--surface-raised) 92%, transparent);
   flex-shrink: 0;
 }
+
+.resource-detail-loading {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: 220px;
+  color: var(--muted);
+}
+.resource-detail-error {
+  display: grid;
+  place-items: center;
+  gap: 12px;
+  padding: 36px var(--detail-space, 24px);
+  overflow-y: auto;
+  text-align: center;
+}
+.resource-detail-error span { color: var(--muted); }
 
 .resource-modal-badge-row {
   display: flex;
@@ -7463,16 +7487,7 @@ select:focus-visible {
 }
 
 .record-detail-loading {
-  display: flex;
-  flex-direction: row;
-  align-items: center;
-  justify-content: center;
-  gap: 9px;
   width: min(340px, 100%);
-  min-height: 150px;
-  padding: 30px;
-  color: var(--muted);
-  font-size: 12px;
 }
 
 .record-detail-head {
@@ -7486,6 +7501,19 @@ select:focus-visible {
   border-bottom: 1px solid var(--line);
   backdrop-filter: blur(16px);
   -webkit-backdrop-filter: blur(16px);
+}
+
+.record-detail-loading .record-detail-head {
+  align-items: center;
+  border-bottom: 0;
+}
+
+.record-detail-loading h2 {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  color: var(--muted);
+  font-size: 14px;
 }
 
 .record-detail-heading {
@@ -8337,6 +8365,10 @@ select:focus-visible {
     justify-items: start;
     width: 100%;
   }
+
+  .record-detail-loading .record-detail-head-actions {
+    width: auto;
+  }
 }
 
 /* ---------- 待匹配审核台 ---------- */
@@ -8764,8 +8796,6 @@ select:focus-visible {
 .pending-foot-total { justify-self: end; color: var(--subtle); font-size: 10px; }
 .pending-meta-note { margin-left: 5px; color: var(--subtle); opacity: .78; cursor: help; }
 
-.pending-drawer-backdrop { display: none; }
-
 /* 候选是待匹配页的主操作：提到摘要下方后给一点视觉强调。 */
 .candidate-section.priority {
   padding-top: 13px;
@@ -8790,14 +8820,6 @@ select:focus-visible {
 
 @media (max-width: 1180px) {
   .pending-workbench { grid-template-columns: minmax(0, 1fr); }
-  .pending-drawer-backdrop {
-    position: fixed;
-    inset: 0;
-    z-index: 19;
-    display: block;
-    background: rgba(4, 4, 8, .5);
-    backdrop-filter: blur(2px);
-  }
 }
 
 @media (max-width: 760px) {

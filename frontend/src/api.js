@@ -35,38 +35,49 @@ async function request(path, options = {}) {
     if (signal.aborted) controller.abort();
     else signal.addEventListener("abort", abort, { once: true });
   }
-  let response;
   try {
-    response = await fetch(path, {
-    ...fetchOptions,
-    headers: {
-      "Content-Type": "application/json",
-      ...(token ? { "X-Admin-Token": token } : {}),
-      ...(fetchOptions.headers || {}),
-    },
-    signal: controller.signal,
+    const response = await fetch(path, {
+      ...fetchOptions,
+      headers: {
+        "Content-Type": "application/json",
+        ...(token ? { "X-Admin-Token": token } : {}),
+        ...fetchOptions.headers,
+      },
+      signal: controller.signal,
+    }).catch((error) => {
+      if (error?.name === "AbortError") throw error;
+      throw new Error("网络请求失败，请检查服务是否运行。");
     });
+    return await parseResponse(response);
   } catch (error) {
-    if (error?.name === "AbortError") {
-      const abortError = new Error(signal?.aborted ? "请求已取消。" : "请求超时，请稍后重试。");
-      abortError.name = "AbortError";
-      throw abortError;
-    }
-    throw new Error("网络请求失败，请检查服务是否运行。");
+    if (error?.name !== "AbortError") throw error;
+    const cancelled = signal?.aborted;
+    const failure = new Error(cancelled ? "请求已取消。" : "请求超时，请稍后重试。");
+    failure.name = cancelled ? "AbortError" : "TimeoutError";
+    throw failure;
   } finally {
     clearTimeout(timer);
     signal?.removeEventListener("abort", abort);
   }
+}
+
+async function parseResponse(response) {
   const contentType = response.headers.get("content-type") || "";
   if (response.status === 204) return {};
   if (!contentType.includes("application/json")) {
-    const text = await response.text().catch(() => "");
+    const text = await response.text().catch((error) => {
+      if (error?.name === "AbortError") throw error;
+      return "";
+    });
     if (!response.ok) {
       throw new Error(text.slice(0, 200) || `请求失败 (${response.status})`);
     }
     throw new Error(text.trimStart().startsWith("<!doctype") ? "接口未就绪，请重启服务后重试" : "服务返回了非 JSON 数据");
   }
-  const payload = await response.json().catch(() => null);
+  const payload = await response.json().catch((error) => {
+    if (error?.name === "AbortError") throw error;
+    return null;
+  });
   if (payload === null) throw new Error("服务返回了无法解析的数据");
   if (!response.ok) {
     if (payload.code === "admin_token_required") {

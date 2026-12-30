@@ -1,6 +1,23 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { getMediaDetail } from "../src/api.js";
+import { getIngestionRecord, getMediaDetail } from "../src/api.js";
+
+test("closing an ingestion detail cancels a slow response body", async (t) => {
+  const controller = new AbortController();
+  let started;
+  const reading = new Promise((resolve) => { started = resolve; });
+  t.mock.method(globalThis, "fetch", async (_path, { signal }) => ({
+    ...jsonResponse({}),
+    json: () => new Promise((_, reject) => {
+      signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+      started();
+    }),
+  }));
+  const pending = getIngestionRecord("test-record", controller.signal);
+  await reading;
+  controller.abort();
+  await assert.rejects(pending, { name: "AbortError" });
+});
 
 function jsonResponse(payload, status = 200) {
   return {
