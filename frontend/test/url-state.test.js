@@ -22,13 +22,37 @@ test("media URL state accepts only supported page sizes and preserves non-filter
   assert.equal(next.has("pageSize"), false);
 });
 
+test("resource media type survives reload and clears independently of group and provider", () => {
+  const params = new URLSearchParams("group=media&provider=123&media_type=movie");
+  const filters = readResourceFilters(params);
+  assert.equal(filters.media_type, "movie");
+  const tv = withResourceFilters(params, { ...filters, media_type: "tv" });
+  assert.equal(readResourceFilters(tv).media_type, "tv");
+  const reset = withResourceFilters(tv, { ...filters, media_type: "all" });
+  assert.equal(reset.toString(), "group=media&provider=123");
+  assert.equal(readResourceFilters(reset).media_type, "all");
+  assert.equal(readResourceFilters(new URLSearchParams("media_type=series")).media_type, "all");
+});
+
+test("size sort survives reload and restarts pagination inside the active group", () => {
+  const params = new URLSearchParams("group=series&group_id=series-2&group_page=3&page=4&provider=115&resource=7");
+  for (const sort of ["size_desc", "size_asc"]) {
+    const next = withResourceFilters(params, { ...readResourceFilters(params), sort, page: 1 }, { keepGroup: true });
+    assert.equal(readResourceFilters(next).sort, sort);
+    assert.equal(next.get("group_id"), "series-2");
+    assert.equal(next.get("provider"), "115");
+    for (const key of ["group_page", "page", "resource"]) assert.equal(next.has(key), false);
+  }
+});
+
 test("resource URL state drops stale group/detail selections when filters change", () => {
-  const params = new URLSearchParams("resource=3&group_id=series-2&provider=115");
+  const params = new URLSearchParams("resource=3&group_id=series-2&group_page=2&provider=115");
   const filters = readResourceFilters(params);
   assert.equal(filters.provider, "115");
   const next = withResourceFilters(params, filters);
   assert.equal(next.has("resource"), false);
   assert.equal(next.has("group_id"), false);
+  assert.equal(next.has("group_page"), false);
   assert.equal(next.get("provider"), "115");
   assert.deepEqual(defaultMediaFilters("tv").type, "tv");
 });

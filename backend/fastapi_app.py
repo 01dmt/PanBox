@@ -607,6 +607,7 @@ def create_app(
         q: str = Query("", max_length=200),
         resource_group: str = Query("all", max_length=40),
         resource_class: str = Query("all", max_length=40),
+        media_type: str = Query("all", max_length=20),
         provider: str = Query("all", max_length=40),
         availability: str = Query("all", max_length=40),
         tmdb_status: str = Query("all", max_length=40),
@@ -621,7 +622,8 @@ def create_app(
         aggregate: str = Query("", max_length=20),
         include_resources: bool = True,
     ):
-        return list_resources(q=q, resource_group=resource_group, resource_class=resource_class, provider=provider, availability=availability,
+        return list_resources(q=q, resource_group=resource_group, resource_class=resource_class, media_type=media_type,
+                              provider=provider, availability=availability,
                               tmdb_status=tmdb_status, year=year, tag=tag, quality=quality, channel=channel,
                               updated=updated, sort=sort, page=page, page_size=page_size, aggregate=aggregate,
                               include_resources=include_resources, db_path=db())
@@ -632,6 +634,7 @@ def create_app(
         q: str = Query("", max_length=200),
         resource_group: str = Query("all", max_length=40),
         resource_class: str = Query("all", max_length=40),
+        media_type: str = Query("all", max_length=20),
         provider: str = Query("all", max_length=40),
         availability: str = Query("all", max_length=40),
         tmdb_status: str = Query("all", max_length=40),
@@ -642,16 +645,18 @@ def create_app(
         updated: str = Query("all", max_length=20),
         sort: str = Query("updated_desc", max_length=40),
         aggregate: str = Query("person", max_length=20),
+        page: Optional[int] = Query(None, ge=1, le=10_000),
+        page_size: int = Query(50, ge=1, le=100),
     ):
         if aggregate not in {"person", "series"}:
             raise ValueError("资源分组类型无效。")
         if resource_group == "all":
             resource_group = aggregate
         result = list_resources(
-            q=q, resource_group=resource_group, resource_class=resource_class, provider=provider,
+            q=q, resource_group=resource_group, resource_class=resource_class, media_type=media_type, provider=provider,
             availability=availability, tmdb_status=tmdb_status, year=year, tag=tag, quality=quality,
             channel=channel, updated=updated, sort=sort, page=1, page_size=10, aggregate=aggregate,
-            include_resources=True, group_id=group_id, db_path=db(),
+            include_resources=True, group_id=group_id, detail_page=page, detail_size=page_size, db_path=db(),
         )
         if not result["items"]:
             raise HTTPException(404, "资源分组不存在。")

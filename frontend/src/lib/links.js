@@ -1,3 +1,12 @@
+export function safeHttpUrl(value) {
+  try {
+    const url = new URL(value);
+    return ["http:", "https:"].includes(url.protocol) ? url.href : "";
+  } catch {
+    return "";
+  }
+}
+
 export function isEd2k(value) {
   return typeof value === "string" && value.trim().toLowerCase().startsWith("ed2k:");
 }

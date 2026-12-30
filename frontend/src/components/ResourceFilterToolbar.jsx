@@ -15,6 +15,7 @@ import {
 } from "lucide-react";
 import { formatNumber } from "../lib/format";
 import { handleTabListKeyDown } from "../lib/a11y";
+import { RESOURCE_DEFAULTS } from "../urlState";
 
 const CLASS_OPTIONS = [
   ["all", "全部类型"],
@@ -43,7 +44,7 @@ const TMDB = [
   ["error", "匹配错误"],
 ];
 
-const PRIMARY_FILTERS = ["provider", "availability", "tmdb_status"];
+const PRIMARY_FILTERS = ["media_type", "provider", "availability", "tmdb_status"];
 const ADVANCED_FILTERS = ["year", "quality", "tag", "channel"];
 
 const GROUPS = [
@@ -118,6 +119,7 @@ export default function ResourceFilterToolbar({
   ];
 
   const choices = {
+    media_type: [["all", "全部类型"], ["movie", "电影"], ["tv", "剧集"]],
     provider: providers,
     resource_class: CLASS_OPTIONS,
     availability: AVAILABILITY,
@@ -129,7 +131,8 @@ export default function ResourceFilterToolbar({
   };
 
   const labels = {
-    resource_class: "类型",
+    resource_class: "资源分类",
+    media_type: "影视类型",
     provider: "网盘",
     availability: "状态",
     tmdb_status: "TMDB",
@@ -156,7 +159,7 @@ export default function ResourceFilterToolbar({
     Number.isFinite(Number(summary?.[key])) ? summary[key] : fallback;
 
   const hasSearch = Boolean(search && search.trim());
-  const canReset = active.length > 0 || hasSearch;
+  const canReset = active.length > 0 || hasSearch || filters.sort !== RESOURCE_DEFAULTS.sort;
 
   return (
     <section className="resource-filter-toolbar" aria-label="资源库分类与筛选">
@@ -260,13 +263,16 @@ export default function ResourceFilterToolbar({
               <option value="updated_desc">最近更新</option>
               <option value="created_desc">最近入库</option>
               <option value="checked_desc">最近检查</option>
+              <option value="size_desc">体积从大到小</option>
+              <option value="size_asc">体积从小到大</option>
               <option value="title_asc">标题排序</option>
             </select>
           </label>
 
           <button
             type="button"
-            className={`button small filter-expand ${expanded ? "active" : ""}`}
+            className="resource-expand-btn"
+            aria-label={advancedCount ? `更多筛选，已选 ${advancedCount} 项` : "更多筛选"}
             aria-expanded={expanded}
             aria-controls="advanced-resource-filters"
             onClick={() => setExpanded((value) => !value)}
@@ -332,14 +338,14 @@ export default function ResourceFilterToolbar({
         <ul className="active-filters" aria-label="当前资源筛选条件">
           {hasSearch && (
             <li>
-              <span>搜索：{search.trim()}</span>
+              <span title={search.trim()}>搜索：{search.trim()}</span>
               <button
                 type="button"
                 className="icon-only"
                 aria-label="移除搜索条件"
                 onClick={() => onSearch?.("")}
               >
-                ×
+                <X size={13} aria-hidden="true" />
               </button>
             </li>
           )}
@@ -347,7 +353,7 @@ export default function ResourceFilterToolbar({
             const label = choices[key]?.find(([id]) => id === value)?.[1] || value;
             return (
               <li key={key}>
-                <span>
+                <span title={label}>
                   {labels[key] || key}：{label}
                 </span>
                 <button
@@ -356,7 +362,7 @@ export default function ResourceFilterToolbar({
                   aria-label={`移除${labels[key] || key}筛选`}
                   onClick={() => onChange({ [key]: "all" })}
                 >
-                  ×
+                  <X size={13} aria-hidden="true" />
                 </button>
               </li>
             );

@@ -170,6 +170,34 @@ class ImporterTests(unittest.TestCase):
         self.assertEqual((source.source_type, source.provider), ("123", "123"))
         self.assertEqual(source.source_key, "123:https://www.123865.com/s/Oqtgvd-XY9hh?pwd=YSRG")
 
+    def test_share_size_fields_before_or_after_link(self) -> None:
+        for field, expected in [
+            ("💾 体积：2.03 GB", 2179695903), ("📦 大小：768.25MB", 768 * 1024**2 + 256 * 1024),
+            ("📁大小: 1.5g", 3 * 1024**3 // 2), ("分享大小：约 2 TB", 2 * 1024**4),
+            ("文件大小：512 KiB", 512 * 1024), ("File size: 1.25 GiB", 5 * 1024**3 // 4),
+            ("大小：0 GB", None), ("大小：9999999999999 TB", None), ("大小：100 MB/s", None),
+            ("大小：1 GB / 2 GB", None), ("大小：4K", None), ("简介：大小：20 GB", None),
+        ]:
+            for template in ("标题 (2026)\n{}\nhttps://115.com/s/example", "标题 (2026)\nhttps://115.com/s/example\n{}"):
+                with self.subTest(field=field, template=template):
+                    source, = iter_share_sources(template.format(field))
+                    self.assertEqual(source.file_size, expected)
+        source = parse_share_line("https://123pan.com/s/example", context="电影 (2026)\n大小：400 M")
+        self.assertEqual(source.file_size, 400 * 1024**2)
+
+    def test_share_sizes_are_per_link_and_never_replace_ed2k_bytes(self) -> None:
+        one, two = "https://115.com/s/one", "https://123pan.com/s/two"
+        for text, expected in [
+            (f"大小：1G\n{one}\n大小：2G\n{two}", [1024**3, 2 * 1024**3]),
+            (f"{one}\n大小：1G\n{two}\n大小：2G", [1024**3, 2 * 1024**3]),
+            (f"体积：3G\n{one}\n{two}", [None, None]),
+            (f"大小：1G\n大小：2G\n{one}\n{two}", [None, None]),
+            (f"大小：1G\n{one}\n{two}\n大小：2G", [None, None]),
+            (f"体积：1G\n{one}\ned2k://|file|test.mkv|42|{'A'*32}|/", [1024**3, 42]),
+        ]:
+            with self.subTest(text=text):
+                self.assertEqual([s.file_size for s in iter_sources(text)], expected)
+
     def test_parses_guangya_share_and_adjacent_password(self) -> None:
         source = next(iter_share_sources(
             "电影 (2024)\n访问码：abcd\n🔗 https://www.guangyapan.com/s/example"
@@ -503,6 +531,12 @@ class ImporterTests(unittest.TestCase):
         self.assertEqual((source.title, source.year, source.media_type), ("魅影神捕", 2026, "tv"))
         self.assertEqual((source.season, source.episode), (1, 1))
         self.assertEqual(source.metadata["episode_range"], [1, 25])
+
+    def test_share_episode_range_attached_to_season(self) -> None:
+        details = parse_share_heading("📺 剧集：心诉 (2026) S02E05-E08 / 全30集")
+        self.assertEqual((details["season"], details["episode"]), (2, 5))
+        self.assertEqual(details["episode_range"], [5, 8])
+        self.assertEqual(details["episode_total"], 30)
 
     def test_parses_four_digit_episode_spans(self) -> None:
         source = parse_share_line("🎬 名侦探柯南：犯人犯泽先生 (2022) TV版1-1275集\thttps://115cdn.com/s/a?password=x#")

@@ -171,8 +171,8 @@ export function getResources(params, signal) {
   return request(`/api/resources?${query.toString()}`, { signal });
 }
 
-export function getResourceGroup(groupId, params, signal) {
-  const query = new URLSearchParams({ group_id: groupId });
+export function getResourceGroup(groupId, params, signal, page = 1) {
+  const query = new URLSearchParams({ group_id: groupId, page: String(page), page_size: "50" });
   Object.entries(params).forEach(([key, value]) => {
     if (key === "include_resources" || key === "page" || key === "page_size") return;
     if (value !== undefined && value !== null && value !== "") query.set(key, String(value));

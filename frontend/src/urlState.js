@@ -19,6 +19,7 @@ const MEDIA_FILTER_KEYS = [
 const RESOURCE_FILTER_KEYS = [
   "group",
   "resource_class",
+  "media_type",
   "provider",
   "availability",
   "tmdb_status",
@@ -53,6 +54,7 @@ const MEDIA_DEFAULTS = Object.freeze({
 export const RESOURCE_DEFAULTS = Object.freeze({
   group: "all",
   resource_class: "all",
+  media_type: "all",
   provider: "all",
   availability: "all",
   tmdb_status: "all",
@@ -118,6 +120,9 @@ export function readResourceFilters(params) {
       filters.page = positiveInt(params.get(key), RESOURCE_DEFAULTS.page);
     } else if (key === "pageSize") {
       filters.pageSize = readPageSize(params, RESOURCE_DEFAULTS.pageSize, [30, 50, 100]);
+    } else if (key === "media_type") {
+      const type = params.get(key);
+      if (type === "movie" || type === "tv") filters.media_type = type;
     } else {
       filters[key] = readString(params, key, RESOURCE_DEFAULTS[key]);
     }
@@ -142,11 +147,12 @@ export function withMediaFilters(params, filters, view) {
   return next;
 }
 
-export function withResourceFilters(params, filters) {
+export function withResourceFilters(params, filters, { keepGroup = false } = {}) {
   const next = new URLSearchParams(params);
   RESOURCE_FILTER_KEYS.forEach((key) => next.delete(key));
-  // 分组详情和资源详情都依赖当前筛选结果，筛选变化后一并退出。
-  next.delete("group_id");
+  // 只切换排序时留在当前分组，并从组内第一页开始。
+  if (!keepGroup) next.delete("group_id");
+  next.delete("group_page");
   next.delete("resource");
   putNonDefault(next, filters, RESOURCE_DEFAULTS, RESOURCE_FILTER_KEYS);
   return next;

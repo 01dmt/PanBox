@@ -62,3 +62,16 @@ test("detail API forwards AbortSignal and preserves AbortError identity", async 
     if (originalWindow) globalThis.window = originalWindow;
   }
 });
+
+test("group requests use their own page and keep source filters", async () => {
+  const { getResourceGroup } = await import("../src/api.js");
+  const originalFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = async (path) => jsonResponse(Object.fromEntries(new URL(path, "http://localhost").searchParams));
+    const params = { aggregate: "person", q: "电影", media_type: "movie", page: 8, page_size: 30, include_resources: false };
+    const result = await getResourceGroup("person-测试", params, undefined, 2);
+    assert.deepEqual(result, { group_id: "person-测试", aggregate: "person", q: "电影", media_type: "movie", page: "2", page_size: "50" });
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});

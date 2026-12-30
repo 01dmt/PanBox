@@ -1,8 +1,10 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useRef, useState } from "react";
 import {
   Archive,
+  ArrowDown,
   ArrowLeft,
-  Check,
+  ArrowUp,
+  ArrowUpDown,
   ChevronRight,
   Clipboard,
   Cloud,
@@ -12,21 +14,23 @@ import {
   FileText,
   Film,
   Folder,
-  HardDrive,
   Link,
   LoaderCircle,
   Monitor,
   Music2,
   RefreshCw,
+  ScanText,
+  Send,
   Subtitles,
   UserRound,
   X,
 } from "lucide-react";
 import { getResourceAccess } from "../api";
-import { formatBytes, formatDate, formatDateTime, formatNumber, posterUrl } from "../lib/format";
+import { displayMediaType, formatBytes, formatDate, formatDateTime, formatNumber, formatSeasonEpisode, posterUrl, SOURCE_LABELS } from "../lib/format";
+import { safeHttpUrl } from "../lib/links";
 import { useDialogFocus } from "../lib/a11y";
 
-const CLASS_LABELS = { media: "影视", collection: "合集", music: "音乐", person: "人物", other: "其他" };
+const CLASS_LABELS = { media: "影视", collection: "合集", music: "音乐", person: "人物", nsfw: "成人/NSFW", other: "其他" };
 const TMDB_LABELS = { matched: "TMDB 已匹配", review: "待确认", not_found: "未找到", error: "匹配错误", unrecognized: "未识别" };
 const AVAILABILITY_LABELS = { available: "可用", pending: "待检查", invalid: "失效", unknown: "未知" };
 
@@ -58,6 +62,20 @@ function ProviderMark({ provider, compact = false }) {
       <b>{provider?.label || "未知来源"}</b>
     </span>
   );
+}
+
+function resourceHeading(item) {
+  const title = item.title || item.filename || "未命名资源";
+  const type = item.media_type;
+  const label = type === "movie" || type === "tv" ? displayMediaType(type) : "";
+  const code = type === "tv" ? formatSeasonEpisode(item, item.summary?.episode_range) : "";
+  const showEpisode = code && !title.toUpperCase().includes(code);
+  return {
+    title,
+    detailLabel: `查看${label} ${title}${showEpisode ? ` ${code}` : ""} 详情`,
+    badge: label && <span className="resource-media-type" data-type={type}>{label}</span>,
+    episode: showEpisode && <span className="resource-episode">{code}</span>,
+  };
 }
 
 function StatusDot({ status }) {
@@ -124,7 +142,7 @@ function ResourceTableRow({
   checkingId,
   onCopyNotice,
 }) {
-  const title = item.title || item.filename || "未命名资源";
+  const { title, detailLabel, badge, episode } = resourceHeading(item);
   const facts = extractResourceFacts(item);
   const isSelected = selectedId === item.id;
   const isChecking = checkingId === item.id;
@@ -152,7 +170,7 @@ function ResourceTableRow({
       role="row"
       tabIndex={0}
       onKeyDown={(e) => (e.key === "Enter" || e.key === " ") && (e.preventDefault(), onSelect(item.id))}
-      aria-label={`查看 ${title} 详情`}
+      aria-label={detailLabel}
     >
       {/* 1. Main: Thumbnail + Title + TMDB relation subline */}
       <div className="table-col col-main">
@@ -166,9 +184,13 @@ function ResourceTableRow({
           )}
         </div>
         <div className="table-title-meta">
-          <strong className="table-title" title={title}>
-            {title}
-          </strong>
+          <div className="resource-title-line">
+            {badge}
+            <strong className="table-title" title={title}>
+              {title}
+            </strong>
+            {episode}
+          </div>
           {item.tmdb_title ? (
             <span className="table-subline" title={`关联影视: ${item.tmdb_title} (${item.year || "未知"})`}>
               关联: {item.tmdb_title} {item.year ? `(${item.year})` : ""}
@@ -268,6 +290,8 @@ function ResourceTableRow({
    ========================================================================== */
 function ResourceTableView({
   items,
+  sort,
+  onSort,
   selectedId,
   onSelect,
   onAction,
@@ -275,13 +299,25 @@ function ResourceTableView({
   checkingId,
   onCopyNotice,
 }) {
+  const descending = sort === "size_desc";
+  const sizeOrder = descending ? "descending" : sort === "size_asc" ? "ascending" : "none";
+  const SizeIcon = descending ? ArrowDown : sort === "size_asc" ? ArrowUp : ArrowUpDown;
   return (
     <div className="resource-table-container" role="table" aria-label="资源清单表格">
       <div className="resource-table-head" role="row">
         <div className="table-col col-main" role="columnheader">资源名称 / 关联影视</div>
         <div className="table-col col-provider" role="columnheader">网盘</div>
         <div className="table-col col-facts" role="columnheader">规格标签</div>
-        <div className="table-col col-size" role="columnheader">体积</div>
+        <div className="table-col col-size" role="columnheader" aria-sort={sizeOrder}>
+          <button
+            type="button"
+            className="resource-size-sort"
+            onClick={() => onSort(descending ? "size_asc" : "size_desc")}
+            title={descending ? "按体积从小到大排序" : "按体积从大到小排序"}
+          >
+            体积 <SizeIcon size={13} aria-hidden="true" />
+          </button>
+        </div>
         <div className="table-col col-channel" role="columnheader">来源频道</div>
         <div className="table-col col-status" role="columnheader">状态</div>
         <div className="table-col col-date" role="columnheader">时间</div>
@@ -316,7 +352,7 @@ function ResourceAssetCard({
   onCheck,
   checkingId,
 }) {
-  const title = item.title || item.filename || "未命名资源";
+  const { title, detailLabel, badge, episode } = resourceHeading(item);
   const facts = extractResourceFacts(item);
   const isSelected = selectedId === item.id;
   const isChecking = checkingId === item.id;
@@ -332,7 +368,7 @@ function ResourceAssetCard({
         e.preventDefault();
         onSelect(item.id);
       }}
-      aria-label={`查看 ${title} 详情`}
+      aria-label={detailLabel}
     >
       <div className="resource-card-top">
         <div className="resource-card-provider">
@@ -359,9 +395,13 @@ function ResourceAssetCard({
           )}
         </div>
         <div className="resource-card-main">
-          <h3 className="resource-card-title" title={title}>
-            {title}
-          </h3>
+          <div className="resource-title-line">
+            {badge}
+            <h3 className="resource-card-title" title={title}>
+              {title}
+            </h3>
+            {episode}
+          </div>
           {item.tmdb_title && item.tmdb_title !== title && (
             <p className="resource-card-relation" title={item.tmdb_title}>
               关联作品: {item.tmdb_title} {item.year ? `(${item.year})` : ""}
@@ -373,6 +413,9 @@ function ResourceAssetCard({
       <div className="resource-card-dotted-divider" aria-hidden="true" />
 
       <div className="resource-card-facts">
+        {item.summary?.total_size > 0 && (
+          <span className="resource-fact-pill" title="文件体积">{formatBytes(item.summary.total_size)}</span>
+        )}
         {facts.map((fact, idx) => (
           <span key={idx} className={`resource-fact-pill ${fact.type}`} title={fact.label}>
             <span>{fact.label}</span>
@@ -427,8 +470,10 @@ function GroupRow({ group, onOpen, kind = "person" }) {
       </strong>
 
       <div className="person-count-col">
-        <span>{formatNumber(group.resource_count)} 条{isSeries ? "链接" : "资源"}</span>
-        <small>({formatNumber(availability.available || 0)} 可用)</small>
+        <span>
+          {formatNumber(group.resource_count)} 条{isSeries ? "链接" : "资源"} <small>({formatNumber(availability.available || 0)} 可用)</small>
+        </span>
+        {group.summary?.total_size > 0 && <small>已知体积 {formatBytes(group.summary.total_size)}</small>}
       </div>
 
       <div className="person-tags-col">
@@ -456,8 +501,11 @@ function GroupRow({ group, onOpen, kind = "person" }) {
 
 export function PersonResources({
   group,
+  sort,
+  onSort,
   loading = false,
   onBack,
+  onPageChange,
   backLabel,
   selectedId,
   onSelect,
@@ -465,19 +513,12 @@ export function PersonResources({
   onCheck,
   checkingId,
 }) {
-  const [page, setPage] = useState(1);
   const availability = group.availability_counts || {};
   const isSeries = group.resource_class === "collection";
   const resolvedBackLabel = backLabel || (isSeries ? "返回合集列表" : "返回人物列表");
-  const pageSize = 50;
   const resources = group.resources || [];
-  const pages = Math.max(1, Math.ceil(resources.length / pageSize));
-  const current = Math.min(Math.max(1, page), pages);
-  const visible = resources.slice((current - 1) * pageSize, current * pageSize);
-
-  useEffect(() => {
-    setPage(1);
-  }, [group.id]);
+  const pages = group.pages ?? 1;
+  const current = group.page ?? 1;
 
   return (
     <section className="resource-library-main" aria-label={`${group.title} 的资源`}>
@@ -490,6 +531,7 @@ export function PersonResources({
           <h2>{group.title}</h2>
           <p>
             {formatNumber(group.resource_count)} 条相关资源 · {formatNumber(availability.available || 0)} 个可用来源
+            {group.summary?.total_size > 0 && ` · 已知体积 ${formatBytes(group.summary.total_size)}`}
             {(group.providers || []).length
               ? ` · ${group.providers.map((p) => `${p.label} ${p.count}`).join(" / ")}`
               : ""}
@@ -503,7 +545,9 @@ export function PersonResources({
         </div>
       ) : (
         <ResourceTableView
-          items={visible}
+          items={resources}
+          sort={sort}
+          onSort={onSort}
           selectedId={selectedId}
           onSelect={onSelect}
           onAction={onAction}
@@ -514,13 +558,13 @@ export function PersonResources({
 
       {pages > 1 && (
         <footer className="resource-library-pagination">
-          <button type="button" disabled={current <= 1} onClick={() => setPage(current - 1)}>
+          <button type="button" disabled={loading || current <= 1} onClick={() => onPageChange(current - 1)}>
             上一页
           </button>
           <span>
-            第 {current} / {pages} 页 · 共 {formatNumber(resources.length)} 条
+            第 {current} / {pages} 页 · 共 {formatNumber(group.resource_count)} 条
           </span>
-          <button type="button" disabled={current >= pages} onClick={() => setPage(current + 1)}>
+          <button type="button" disabled={loading || current >= pages} onClick={() => onPageChange(current + 1)}>
             下一页
           </button>
         </footer>
@@ -534,6 +578,8 @@ export function PersonResources({
    ========================================================================== */
 export default function ResourceLibrary({
   items = [],
+  sort,
+  onSort,
   loading,
   grouped = "",
   selectedId,
@@ -554,6 +600,7 @@ export default function ResourceLibrary({
   const groupKind = grouped === true ? "person" : grouped;
   const isGrouped = Boolean(groupKind);
   const [internalLayoutMode, setInternalLayoutMode] = useState(() => {
+    if (typeof window === "undefined") return "table";
     try {
       return localStorage.getItem("panbox-resource-layout-mode") || "table";
     } catch {
@@ -645,6 +692,8 @@ export default function ResourceLibrary({
         layoutMode === "table" ? (
           <ResourceTableView
             items={items}
+            sort={sort}
+            onSort={onSort}
             selectedId={selectedId}
             onSelect={onSelect}
             onAction={onAction}
@@ -727,49 +776,92 @@ function DetailValue({ label, children }) {
   );
 }
 
-function CopyButton({ value, label = "复制" }) {
-  const [copied, setCopied] = useState(false);
-  if (!value) return null;
-  const copy = async () => {
-    await navigator.clipboard.writeText(value);
-    setCopied(true);
-    window.setTimeout(() => setCopied(false), 1400);
-  };
+function MessageSource({ message, item }) {
+  const { service, channel_name, channel_username, published_at, received_at } = message || {};
+  const username = channel_username && "@" + channel_username.replace(/^@+/, "");
+  const channel = message ? channel_name : item?.channel;
   return (
-    <button type="button" className="button small ghost" onClick={copy}>
-      {copied ? <Check size={14} /> : <Clipboard size={14} />}
-      {copied ? "已复制" : label}
-    </button>
+    <section className="resource-message-source">
+      <div className="resource-section-head">
+        <h3><Send size={16} />消息来源</h3>
+        {service && service !== "unknown" && <span>{SOURCE_LABELS[service] || service}</span>}
+      </div>
+      <strong>{channel || username || "未记录频道"}</strong>
+      {channel && username && channel !== username && <span>{username}</span>}
+      <dl className="resource-detail-facts">
+        {published_at && <DetailValue label="发布时间">
+          <time dateTime={published_at}>{formatDateTime(published_at, { full: true })}</time>
+        </DetailValue>}
+        {received_at && <DetailValue label="接收时间">
+          <time dateTime={received_at}>{formatDateTime(received_at, { full: true })}</time>
+        </DetailValue>}
+        {!published_at && !received_at && item?.created_at && <DetailValue label="入库时间">
+          <time dateTime={item.created_at}>{formatDateTime(item.created_at, { full: true })}</time>
+        </DetailValue>}
+      </dl>
+    </section>
   );
 }
 
-/* Centered Modal Dialog for Resource Inspection (Clean Default + Click-to-Expand Raw Messages on Right) */
-function RawMessageCard({ message, repeat = false }) {
+function Recognition({ item, onViewMedia }) {
+  const { badge } = resourceHeading(item);
+  const matched = item.tmdb_status === "matched";
+  const title = (matched && item.tmdb_title) || item.media_title || item.title;
+  const summary = item.summary || {};
+  const specs = summary.quality_tags?.length ? summary.quality_tags : [item.quality].filter(Boolean);
   return (
-    <article className={`resource-raw-card ${repeat ? "is-repeat" : ""}`}>
-      <div className="resource-raw-card-head">
-        <div className="resource-raw-channel">
-          <strong>{message.channel_name || "未知频道"}</strong>
-          {message.message_url && (
-            <a
-              href={message.message_url}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="resource-raw-link"
-              title="在 Telegram 中查看原消息"
-            >
-              <ExternalLink size={12} />
-            </a>
-          )}
-        </div>
-        <small className="resource-raw-time">
-          {message.received_at ? formatDateTime(message.received_at) : ""}
-        </small>
+    <section className="resource-recognition">
+      <div className="resource-section-head">
+        <h3><ScanText size={17} />识别结果</h3>
+        {matched && item.media_id && onViewMedia && (
+          <button type="button" className="resource-text-link" onClick={() => onViewMedia(item.media_id)}>
+            在影视库查看 <ChevronRight size={13} />
+          </button>
+        )}
       </div>
-      <div className="resource-raw-content">
-        <pre>{message.raw_text || "无正文内容"}</pre>
+      <div className="resource-recognized-title">
+        {badge || <span className="resource-media-type">{CLASS_LABELS[item.resource_class] || "其他"}</span>}
+        <strong>{title}{item.year ? " (" + item.year + ")" : ""}</strong>
       </div>
-    </article>
+      <div className="resource-recognition-meta">
+        {matched ? "TMDB #" + item.tmdb_id : TMDB_LABELS[item.tmdb_status] || "未识别"}
+        {summary.total_size > 0 && <span> · 体积 {formatBytes(summary.total_size)}</span>}
+      </div>
+      {specs.length > 0 && <div className="resource-detail-specs" aria-label="技术标签">
+        {specs.map((spec) => <span key={spec}>{spec}</span>)}
+      </div>}
+    </section>
+  );
+}
+
+function OriginalMessage({ message, fallback }) {
+  const url = safeHttpUrl(message?.message_url);
+  const text = message?.raw_text || fallback;
+  return (
+    <section className="resource-original">
+      <div className="resource-section-head">
+        <h3><FileText size={16} />原始消息</h3>
+        {url && <a className="resource-text-link" href={url} target="_blank" rel="noopener noreferrer">
+          查看原帖 <ExternalLink size={13} />
+        </a>}
+      </div>
+      {text ? <pre>{text}</pre> : <p>没有保存原始消息。</p>}
+    </section>
+  );
+}
+
+function MoreMessages({ title, messages }) {
+  if (!messages?.length) return null;
+  return (
+    <details className="resource-fold">
+      <summary><ChevronRight size={15} />{title}<span>{messages.length}</span></summary>
+      {messages.map((message) => (
+        <article key={message.id} className="resource-inspection">
+          <MessageSource message={message} />
+          <OriginalMessage message={message} />
+        </article>
+      ))}
+    </details>
   );
 }
 
@@ -826,6 +918,100 @@ function RevealCodeButton({ resourceId }) {
   );
 }
 
+function ResourceSettings({ item, onUpdate, onCheck, checking }) {
+  const [editing, setEditing] = useState(false);
+
+  function save(event) {
+    event.preventDefault();
+    const data = new FormData(event.currentTarget);
+    onUpdate(item.id, {
+      resource_class: data.get("resource_class"),
+      tags: data.get("tags").split(/[\s,，]+/).filter(Boolean),
+      notes: data.get("notes"),
+    });
+    setEditing(false);
+  }
+
+  return (
+    <details className="resource-fold">
+      <summary>
+        <ChevronRight size={15} />分享信息与备注
+        {item.has_access_code && <span>含提取码</span>}
+        {item.last_check_error && <span className="resource-check-error">检查异常</span>}
+      </summary>
+      <div className="resource-settings">
+        <dl className="resource-detail-facts">
+          <DetailValue label="分享链接">{item.url_masked}</DetailValue>
+          {item.has_access_code && <DetailValue label="提取码">
+            <RevealCodeButton resourceId={item.id} />
+          </DetailValue>}
+          {item.last_checked_at && <DetailValue label="上次检查">
+            {formatDateTime(item.last_checked_at, { full: true })}
+          </DetailValue>}
+          {!editing && <>
+            <DetailValue label="资源分类">{CLASS_LABELS[item.resource_class]}</DetailValue>
+            {item.tags?.length > 0 && <DetailValue label="标签">{item.tags.join(" · ")}</DetailValue>}
+            {item.notes && <DetailValue label="备注">{item.notes}</DetailValue>}
+          </>}
+        </dl>
+        {item.last_check_error && <p className="resource-check-error">{item.last_check_error}</p>}
+        {editing ? (
+          <form className="resource-edit-form" onSubmit={save}>
+            <label>资源分类
+              <select name="resource_class" defaultValue={item.resource_class}>
+                {Object.entries(CLASS_LABELS).map(([value, label]) => (
+                  <option value={value} key={value}>{label}</option>
+                ))}
+              </select>
+            </label>
+            <label>标签（空格分隔）<input name="tags" defaultValue={item.tags?.join(" ")} /></label>
+            <label>备注<textarea name="notes" defaultValue={item.notes} rows="3" /></label>
+            <div className="resource-detail-actions">
+              <button type="submit" className="re0-btn re0-btn-primary small">保存修改</button>
+              <button type="button" className="re0-btn small" onClick={() => setEditing(false)}>取消</button>
+            </div>
+          </form>
+        ) : (
+          <div className="resource-detail-actions">
+            <button type="button" className="re0-btn small" onClick={() => setEditing(true)}>编辑</button>
+            {item.provider?.can_check && (
+              <button type="button" className="re0-btn small" disabled={checking} onClick={() => onCheck(item.id)}>
+                <RefreshCw size={13} className={checking ? "spin" : ""} />
+                {checking ? "检查中…" : "检查链接"}
+              </button>
+            )}
+          </div>
+        )}
+      </div>
+    </details>
+  );
+}
+
+function RelatedResources({ sources, onAction }) {
+  if (!sources?.length) return null;
+  return (
+    <details className="resource-fold">
+      <summary><ChevronRight size={15} />同作品的其他资源<span>{sources.length}</span></summary>
+      <div className="resource-related-grid">
+        {sources.map((source) => (
+          <button
+            type="button"
+            key={source.id}
+            className="resource-related-item"
+            onClick={() => onAction(source.id, "select")}
+          >
+            <ProviderMark provider={source.provider} compact />
+            <span className="resource-title-line">
+              <span className="related-title" title={source.title}>{source.title}</span>
+              {resourceHeading(source).episode}
+            </span>
+            <StatusDot status={source.availability_status} />
+          </button>
+        ))}
+      </div>
+    </details>
+  );
+}
 
 export function ResourceDetail({
   item,
@@ -839,36 +1025,16 @@ export function ResourceDetail({
   onViewMedia,
   open = false,
 }) {
-  const [editing, setEditing] = useState(false);
-  const [tags, setTags] = useState([]);
-  const [notes, setNotes] = useState("");
-  const [resourceClass, setResourceClass] = useState("media");
-  const [showRaw, setShowRaw] = useState(false);
   const dialogRef = useRef(null);
-
   useDialogFocus({ open, dialogRef, onClose });
-
-  useEffect(() => {
-    setTags(item?.tags || []);
-    setNotes(item?.notes || "");
-    setResourceClass(item?.resource_class || "media");
-    setEditing(false);
-    setShowRaw(false);
-  }, [item?.id]);
-
-  const summary = item?.summary || {};
-
   if (!open) return null;
 
+  const [original, ...others] = item?.original_messages || [];
+  const heading = item && resourceHeading(item);
   return (
-    <div
-      className="resource-modal-overlay"
-      data-modal-overlay
-      onClick={onClose}
-      role="presentation"
-    >
+    <div className="resource-modal-overlay" data-modal-overlay onClick={onClose} role="presentation">
       <div
-        className={`resource-modal-dialog ${showRaw ? "has-raw-expanded" : ""}`}
+        className="resource-modal-dialog"
         ref={dialogRef}
         role="dialog"
         aria-modal="true"
@@ -877,40 +1043,12 @@ export function ResourceDetail({
         onClick={(e) => e.stopPropagation()}
       >
         <header className="resource-modal-head">
-          {item ? (
-            <div className="resource-modal-title-box">
-              <div className="resource-modal-badge-row">
-                <span className="resource-modal-id">来源编号 #{item.id}</span>
-                <span className="resource-class-badge">
-                  {CLASS_LABELS[item.resource_class] || "其他"}
-                </span>
-                {item.tmdb_status === "matched" ? (
-                  <span className="resource-tmdb-link">
-                    TMDB #{item.tmdb_id}
-                    {item.media_id && onViewMedia && (
-                      <button
-                        type="button"
-                        className="resource-view-media-btn"
-                        onClick={() => onViewMedia(item.media_id)}
-                      >
-                        在影视库查看 →
-                      </button>
-                    )}
-                  </span>
-                ) : (
-                  <span className="resource-tmdb-unmatched">
-                    {TMDB_LABELS[item.tmdb_status] || "未识别"}
-                  </span>
-                )}
-              </div>
-              <h2 id="resource-modal-title" title={item.title}>
-                {item.title || "未命名资源"}
-              </h2>
-            </div>
-          ) : (
-            <h2 id="resource-modal-title">资源详情</h2>
-          )}
-          <button type="button" className="icon-only resource-modal-close" onClick={onClose} aria-label="关闭详情弹窗">
+          <h2 id="resource-modal-title">
+            <span title={heading?.title}>{heading?.title || "资源详情"}</span>
+            {heading?.episode}
+          </h2>
+          {item && <span className="resource-modal-id">来源 #{item.id}</span>}
+          <button type="button" className="icon-only" onClick={onClose} aria-label="关闭详情弹窗">
             <X size={18} />
           </button>
         </header>
@@ -932,240 +1070,34 @@ export function ResourceDetail({
         ) : (
           <>
             <div className="resource-modal-body">
-              {/* Left Column: Actions, Share Info, Attributes & Related Sources */}
-              <div className="resource-modal-col resource-modal-col-left">
-                {/* Primary Actions Bar */}
-                <div className="resource-detail-actions">
-                  <button
-                    type="button"
-                    className="re0-btn re0-btn-primary"
-                    onClick={() => onAction(item.id, "copy")}
-                  >
-                    <Clipboard size={14} />
-                    <span>复制链接</span>
-                  </button>
-                  <button
-                    type="button"
-                    className="re0-btn re0-btn-ghost"
-                    onClick={() => onAction(item.id, "open")}
-                  >
-                    <ExternalLink size={14} />
-                    <span>打开分享</span>
-                  </button>
-                  <button
-                    type="button"
-                    className="re0-btn re0-btn-ghost icon-only"
-                    disabled={checking || !item.provider?.can_check}
-                    onClick={() => onCheck(item.id)}
-                    title="重新检查链接有效性"
-                  >
-                    <RefreshCw size={14} className={checking ? "spin" : ""} />
-                  </button>
+              <div className="resource-inspection">
+                <div className="resource-overview">
+                  <MessageSource message={original} item={item} />
+                  <Recognition item={item} onViewMedia={onViewMedia} />
                 </div>
-
-                {/* Share Information */}
-                <section className="resource-detail-section first">
-                  <h3 className="resource-section-title">分享信息</h3>
-                  <div className="resource-detail-link">
-                    <span>分享链接</span>
-                    <code>{item.url_masked || "—"}</code>
-                    <CopyButton value={item.url} label="复制" />
-                  </div>
-                  {item.has_access_code && (
-                    <div className="resource-detail-link">
-                      <span>提取码</span>
-                      <code>{item.access_code_masked || "****"}</code>
-                      <RevealCodeButton resourceId={item.id} />
-                    </div>
-                  )}
-                </section>
-
-                {/* Status and Technical Facts */}
-                <section className="resource-detail-section">
-                  <div className="resource-section-head">
-                    <h3 className="resource-section-title">状态与属性</h3>
-                    <button
-                      type="button"
-                      className="re0-btn small"
-                      onClick={() => setEditing((v) => !v)}
-                    >
-                      {editing ? "取消" : "编辑"}
-                    </button>
-                  </div>
-
-                  {editing ? (
-                    <form
-                      className="resource-edit-form"
-                      onSubmit={(e) => {
-                        e.preventDefault();
-                        onUpdate({ resource_class: resourceClass, tags, notes });
-                        setEditing(false);
-                      }}
-                    >
-                      <label>
-                        <span>资源类型</span>
-                        <select
-                          value={resourceClass}
-                          onChange={(e) => setResourceClass(e.target.value)}
-                        >
-                          {Object.entries(CLASS_LABELS).map(([v, l]) => (
-                            <option value={v} key={v}>
-                              {l}
-                            </option>
-                          ))}
-                        </select>
-                      </label>
-                      <label>
-                        <span>标签 (以空格分隔)</span>
-                        <input
-                          value={tags.join(" ")}
-                          onChange={(e) =>
-                            setTags(e.target.value.split(/[\s,，]+/).filter(Boolean))
-                          }
-                          placeholder="4K 国英双语 REMUX"
-                        />
-                      </label>
-                      <label>
-                        <span>备注说明</span>
-                        <textarea
-                          value={notes}
-                          onChange={(e) => setNotes(e.target.value)}
-                          rows="3"
-                          placeholder="输入资源备注..."
-                        />
-                      </label>
-                      <button type="submit" className="re0-btn re0-btn-primary small">
-                        保存修改
-                      </button>
-                    </form>
-                  ) : (
-                    <>
-                      <dl className="resource-detail-facts">
-                        <DetailValue label="网盘平台">
-                          <ProviderMark provider={item.provider} />
-                        </DetailValue>
-                        <DetailValue label="来源状态">
-                          <StatusDot status={item.availability_status} />
-                        </DetailValue>
-                        <DetailValue label="收录频道">{item.channel || "未知频道"}</DetailValue>
-                        <DetailValue label="更新时间">
-                          {formatDateTime(item.last_checked_at || item.updated_at)}
-                        </DetailValue>
-                        <DetailValue label="文件体积">
-                          {formatBytes(summary.total_size)}
-                        </DetailValue>
-                        {(summary.quality_tags || []).length > 0 && (
-                          <DetailValue label="技术规格">
-                            {(summary.quality_tags || []).join(" · ")}
-                          </DetailValue>
-                        )}
-                        {item.notes && <DetailValue label="备注说明">{item.notes}</DetailValue>}
-                      </dl>
-                      {item.last_check_error && (
-                        <div className="resource-check-error">
-                          {item.last_check_error}
-                        </div>
-                      )}
-                    </>
-                  )}
-                </section>
-
-                {/* Related Sources */}
-                {item.related_sources?.length > 0 && (
-                  <section className="resource-detail-section">
-                    <h3 className="resource-section-title">
-                      同一作品的其它网盘 ({item.related_sources.length})
-                    </h3>
-                    <div className="resource-related-grid">
-                      {item.related_sources.map((s) => (
-                        <button
-                          type="button"
-                          key={s.id}
-                          className="resource-related-item"
-                          onClick={() => onAction(s.id, "select")}
-                        >
-                          <ProviderMark provider={s.provider} compact />
-                          <span className="related-title" title={s.title}>{s.title}</span>
-                          <StatusDot status={s.availability_status} />
-                        </button>
-                      ))}
-                    </div>
-                  </section>
-                )}
-
-                {/* Toggle Button to Expand Raw Messages on the Right */}
-                <section className="resource-detail-section">
-                  <button
-                    type="button"
-                    className={`resource-raw-trigger-btn ${showRaw ? "active" : ""}`}
-                    onClick={() => setShowRaw(!showRaw)}
-                    title={showRaw ? "收起右侧原始消息面板" : "在右侧展开原始消息记录"}
-                  >
-                    <div className="raw-trigger-left">
-                      <FileText size={15} />
-                      <span>原始消息记录 ({item.original_messages?.length || 1})</span>
-                    </div>
-                    <span className="raw-trigger-hint">
-                      {showRaw ? "收起右侧 ✕" : "在右侧展开 →"}
-                    </span>
-                  </button>
-                </section>
+                <OriginalMessage message={original} fallback={item.raw_text} />
               </div>
-
-              {/* Right Column: Raw Telegram Messages Expanded on Demand */}
-              {showRaw && (
-                <div className="resource-modal-col resource-modal-col-right">
-                  <section className="resource-raw-messages-section">
-                    <div className="resource-raw-header">
-                      <div className="resource-raw-title-wrap">
-                        <FileText size={15} className="resource-raw-icon" />
-                        <h3 className="resource-section-title">原始消息记录</h3>
-                        <span className="resource-raw-badge">
-                          {item.original_messages?.length ? `${item.original_messages.length} 条记录` : "1 条记录"}
-                        </span>
-                      </div>
-                      <button
-                        type="button"
-                        className="resource-raw-close-btn"
-                        onClick={() => setShowRaw(false)}
-                        title="收起右侧消息"
-                        aria-label="收起右侧原始消息"
-                      >
-                        <X size={14} />
-                      </button>
-                    </div>
-
-                    <div className="resource-raw-messages-list">
-                      {item.original_messages?.length ? (
-                        item.original_messages.map((m) => <RawMessageCard key={m.id} message={m} />)
-                      ) : (
-                        <article className="resource-raw-card">
-                          <div className="resource-raw-card-head">
-                            <strong>{item.channel || "入库消息"}</strong>
-                            <small className="resource-raw-time">
-                              {formatDateTime(item.created_at || item.updated_at)}
-                            </small>
-                          </div>
-                          <div className="resource-raw-content">
-                            <pre>{item.raw_text || "没有保存原始消息。"}</pre>
-                          </div>
-                        </article>
-                      )}
-                      {item.repeat_messages?.length ? (
-                        <details className="resource-raw-repeats">
-                          <summary>
-                            另有 {item.repeat_messages.length} 条消息发过同一链接（重复投稿，默认收起）
-                          </summary>
-                          {item.repeat_messages.map((m) => (
-                            <RawMessageCard key={m.id} message={m} repeat />
-                          ))}
-                        </details>
-                      ) : null}
-                    </div>
-                  </section>
-                </div>
-              )}
+              <MoreMessages title="其他原始消息" messages={others} />
+              <MoreMessages title="重复投稿" messages={item.repeat_messages} />
+              <ResourceSettings item={item} onUpdate={onUpdate} onCheck={onCheck} checking={checking} />
+              <RelatedResources sources={item.related_sources} onAction={onAction} />
             </div>
+            <footer className="resource-modal-foot">
+              <div className="resource-detail-actions">
+                <ProviderMark provider={item.provider} compact />
+                <StatusDot status={item.availability_status} />
+              </div>
+              <div className="resource-detail-actions">
+                {item.provider?.id !== "ed2k" && (
+                  <button type="button" className="re0-btn re0-btn-ghost" onClick={() => onAction(item.id, "open")}>
+                    <ExternalLink size={14} />打开分享
+                  </button>
+                )}
+                <button type="button" className="re0-btn re0-btn-primary" onClick={() => onAction(item.id, "copy")}>
+                  <Clipboard size={14} />复制链接
+                </button>
+              </div>
+            </footer>
           </>
         )}
       </div>

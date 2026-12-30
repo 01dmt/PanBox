@@ -1277,20 +1277,76 @@ def init_db(db_path: str | os.PathLike[str] | None = None) -> Path:
         source_columns = {row["name"] for row in connection.execute("PRAGMA table_info(source_records)")}
         if "last_checked_at" in source_columns:
             connection.execute("CREATE INDEX IF NOT EXISTS idx_sources_updated ON source_records(COALESCE(last_checked_at, created_at) DESC, id DESC)")
+        # SQLite can walk the same index in both directions, with rowid breaking ties.
+        connection.execute("CREATE INDEX IF NOT EXISTS idx_sources_size ON source_records(NULLIF(file_size, 0))")
         # 上面对旧表的重建会连带丢掉索引，重建路径之后再补一次统计用覆盖索引。
         connection.execute("CREATE INDEX IF NOT EXISTS idx_sources_stats ON source_records(source_type, provider, created_at, file_size)")
+        # One narrow scan serves resource categories, filter years/tags and
+        # the sidebar's per-media counts without traversing raw_text overflow pages.
+        connection.execute("""CREATE INDEX IF NOT EXISTS idx_sources_facets
+            ON source_records(media_id, resource_class, availability_status, parsed_year, tags_json)""")
+        # Keep group counts, provider/tag summaries and structured filters off the
+        # large source rows. OR lets SQLite match either resource_class equality.
+        connection.execute("""CREATE INDEX IF NOT EXISTS idx_sources_group_headers
+            ON source_records(resource_class, availability_status, media_id, source_type, provider,
+                              created_at, last_checked_at, file_size, tags_json, parsed_year, quality, source_key)
+            WHERE resource_class='collection' OR resource_class='person'""")
         _ensure_search_index(connection)
-        # Older rows may only have the original S1-S3 heading in metadata.
-        # Backfill the first-class range column so the database and UI agree.
-        for row in connection.execute("SELECT id, metadata_json FROM source_records WHERE season_end IS NULL"):
-            try:
-                metadata = json.loads(row["metadata_json"] or "{}")
-            except (TypeError, json.JSONDecodeError):
-                metadata = {}
-            season_range = metadata.get("season_range")
-            if not (isinstance(season_range, list) and len(season_range) == 2):
-                match = re.search(r"(?i)\bS(\d{1,2})\s*[-~]\s*S?(\d{1,2})(?=$|\D)", str(metadata.get("context") or ""))
-                season_range = [int(match.group(1)), int(match.group(2))] if match else None
-            if isinstance(season_range, list) and len(season_range) == 2 and int(season_range[1]) > int(season_range[0]):
-                connection.execute("UPDATE source_records SET season_end = ? WHERE id = ?", (int(season_range[1]), row["id"]))
+        _backfill_season_end(connection)
+        _backfill_share_sizes(connection)
     return path
+
+
+def _backfill_share_sizes(connection: sqlite3.Connection) -> None:
+    """Use the original delivery, never a later repost or an old directory snapshot."""
+    marker = "source_share_sizes_v1"
+    if connection.execute("SELECT 1 FROM schema_migrations WHERE name=?", (marker,)).fetchone():
+        return
+    from .importers import parse_share_sizes, share_size_key
+
+    # 文本导入没有入库事件，标题上下文和链接行分别保存在 metadata 和 raw_text。
+    rows = connection.execute("""
+        SELECT s.id, s.url, COALESCE(e.raw_text,
+               COALESCE(CASE WHEN json_valid(s.metadata_json) THEN json_extract(s.metadata_json, '$.context') END, '')
+               || char(10) || s.raw_text) AS message
+        FROM source_records s
+        LEFT JOIN ingestion_events e ON e.id = (
+            SELECT l.ingestion_id FROM ingestion_links l
+            WHERE l.source_key = s.source_key AND l.status = 'inserted' ORDER BY l.id LIMIT 1
+        )
+        WHERE s.source_type IN ('115', '123', 'guangya') AND s.file_size IS NULL
+    """)
+    updates = []
+    for row in rows:
+        size = parse_share_sizes(row["message"]).get(share_size_key(row["url"]))
+        if size is not None:
+            updates.append((size, row["id"]))
+    connection.executemany("UPDATE source_records SET file_size=? WHERE id=? AND file_size IS NULL", updates)
+    connection.execute("INSERT INTO schema_migrations(name) VALUES (?)", (marker,))
+
+
+def _backfill_season_end(connection: sqlite3.Connection) -> None:
+    marker = "source_season_end_v1"
+    if connection.execute("SELECT 1 FROM schema_migrations WHERE name=?", (marker,)).fetchone():
+        return
+    # Older rows may only have the original S1-S3 heading in metadata.
+    # Backfill the first-class range column so the database and UI agree.
+    for row in connection.execute("SELECT id, metadata_json FROM source_records WHERE season_end IS NULL"):
+        try:
+            metadata = json.loads(row["metadata_json"] or "{}")
+        except (TypeError, json.JSONDecodeError):
+            metadata = {}
+        if not isinstance(metadata, dict):
+            continue
+        season_range = metadata.get("season_range")
+        if not (isinstance(season_range, list) and len(season_range) == 2):
+            match = re.search(r"(?i)\bS(\d{1,2})\s*[-~]\s*S?(\d{1,2})(?=$|\D)", str(metadata.get("context") or ""))
+            season_range = [int(match.group(1)), int(match.group(2))] if match else None
+        if isinstance(season_range, list) and len(season_range) == 2:
+            try:
+                first, last = map(int, season_range)
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if first < last <= 2**63 - 1:
+                connection.execute("UPDATE source_records SET season_end = ? WHERE id = ?", (last, row["id"]))
+    connection.execute("INSERT INTO schema_migrations(name) VALUES (?)", (marker,))

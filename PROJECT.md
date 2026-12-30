@@ -20,6 +20,10 @@ PanBox 是本地优先的影视资料库，用于接收外部频道转发的资�
 - 入库记录页使用全宽历史列表，手动入库收敛为页面右上角单个按钮并通过弹窗打开；TMDB 连接状态保持为左下角的紧凑状态提示。
 - 入库记录支持点击查看单条消息明细，包括原始正文、提取出的来源链接、处理状态和接收 JSON，便于后续调整识别规则。
 - 入库历史的媒体列显示剧名、年份及已识别季集；单集使用 `S01E14`，多季资源使用 `S1-S3`。
+- 资源库的列表、卡片、来源详情和同作品的其他来源在剧名旁显示各自的季集标记，如 `S01E05`、`S01E06-E08`、`S02`、`S01-S03`。集数区间取自该来源的 `metadata.episode_range`，通过 `summary.episode_range` 返回。旧网盘分享缺少集号或区间时，可用该来源缓存标题首行中明确且与已存字段一致的季集标记补充显示，不回写数据库。
+- 资源详情默认展示原始投稿的渠道、频道、发布时间、接收时间、识别结果与脱敏原文。频道和时间取自同一条入库消息，不把重复投稿的频道或链接检查时间当作原始出处。未关联消息时显示来源保存的原文和入库时间。重复投稿、分享信息与备注、同作品的其他资源默认折叠。
+- 资源库的列表、卡片和详情通过 `summary.total_size` 展示来源体积。网盘分享从原消息中明确的「体积」「大小」「文件大小」「分享大小」等字段按 1024 进制换算为字节，存入 `source_records.file_size`。大小字段可以在链接前或后。多链接需与各自的大小字段逐一交替对应，无法确定归属时留空。存量分享由一次性迁移 `source_share_sizes_v1` 从原始入库消息或文本导入上下文补齐，只填空值，不覆盖已有体积或 ED2K 文件的字节数。
+- 资源库排序菜单和列表的「体积」表头支持 `size_desc` 与 `size_asc`。按筛选命中的字节数排序后再分页，未知体积（空值或零）始终排在末尾，同体积按来源编号固定次序。人物和合集按组内已知体积之和排序，打开分组后按单条来源体积排序。切换排序保留分组并回到第一页。默认仍按最近更新排序。
 - 资源库以来源为单位，使用固定的“全部 / 影视资源 / 音乐 / 人物 / 合集 / 成人/NSFW / 其他 / 未识别”分类导航（UI 名称为「合集」，内部 group key 仍为 `series`）。音乐分类的判定：文件名扩展名是音频（flac/mp3/m4a/ape/wav/…）即算音乐；标题含「音乐 / 专辑 / 歌曲 / 演唱会 / 音乐会 / 交响 / 无损 / 原声大碟 / 单曲 / OST」也算；不含任何视频文件的纯音频作品整体归音乐（歌词、封面跟着走）。`FLAC`/`DSD`/`Hi-Res`/`Live` 这类格式词和常用词不参与判断——它们会撞上电影发布名（`…BluRay.1080p.x264.FLAC`）和片名（`Live and Let Die`）。人物分类先显示人物列表，点开某个人物进入该人物的全部资源视图（分页浏览），不再在列表中直接展开平铺；合集分类同样先按系列/合集聚合为一条（如「RCTD系列合集 690V/3.15T」），点开后列出该合集的全部来源链接。人物来源归入人物，资源包和系列来源归入合集，资源分类为 `nsfw` 的来源归入成人/NSFW，资源分类为 `other` 的来源归入其他；其余来源中已确认 TMDB ID 的归入影视资源，未确认的（含待确认、未找到、匹配错误）归入未识别。存量来源由一次性迁移 `resource_collection_classes_v1` 重算合集归属：合集媒体下的单片文件也跟着归入合集，音乐合集仍留在音乐；不改变无关的 `other/media` 旧分类。七个非“全部”分类互斥，数量之和等于全部来源数；标签数量为全库统计，列表数量为当前分类与细分筛选的结果。
 
 明确不在项目范围内：
@@ -59,6 +63,8 @@ PanBox 是本地优先的影视资料库，用于接收外部频道转发的资�
 后端依赖方向必须保持单向：HTTP/API 层 → 业务服务 → repository/schema；解析器、外部客户端和缓存模块不得反向依赖前端或 HTTP handler。数据库写入集中在 `repository.py`、`ingestion.py` 和对应业务模块，不在路由中拼接 SQL 业务逻辑。
 
 FastAPI 路由只在没有阻塞 I/O 时使用 `async def`；SQLite 查询、文件读取和外部 HTTP 调用使用同步 `def`（由 FastAPI 线程池执行），或显式 `run_in_threadpool`，避免慢查询阻塞事件循环。资源库的全局 summary 和筛选选项按数据库/WAL 版本缓存，写入后自动失效；新增列表筛选时优先复用 `COUNT_CTE` 等轻量查询，并用 `EXPLAIN QUERY PLAN` 验证索引，不把逐行相关子查询放进统计路径。资源库搜索不直接在 `source_records.raw_text` 上建 FTS：同一频道消息会被拆成大量来源行，原文重复可达 1GB 级；原文和事件正文按内容去重到 `search_texts`，再由 `source_text_map`/`event_text_map` 映射，长词使用 trigram FTS，短词（如两字中文）回退到去重后的 LIKE。元数据搜索值物化在 `source_records.search_text`，由 `metadata_json` 触发器维护。仪表盘和 `/api/stats` 的来源汇总（计数、体积、今日新增、类型占比）必须走覆盖索引 `idx_sources_stats`，最近入库、每日趋势和频道贡献走 `ingestion_events(received_at DESC)`：`source_records` 每行都带着完整原文（存量库约 30KB/行、表体 1.5GB），任何一次全表扫描在 NAS 上都是 5 秒级，并会因为仪表盘 30 秒自动刷新被反复触发。
+
+人物和合集按分组分页时，保留 `resource_class=?` 等值条件，以便 SQLite 使用仅包含 `person` 和 `collection` 的部分覆盖索引 `idx_sources_group_headers`。SQLite 3.35 及以上通过 `AS MATERIALIZED` 让分组统计和网盘、标签汇总复用同一批筛选结果。列表只取分组所需字段，展开时按页读取来源详情。修改分组查询时用实际绑定参数验证默认列表及组合筛选的执行计划。
 
 ## 3. 目录职责
 
@@ -105,7 +111,7 @@ FastAPI 路由只在没有阻塞 I/O 时使用 `async def`；SQLite 查询、文
 
 前端一级页面使用 History 路由：`/dashboard`、`/movies`、`/tv`、`/resources`、`/pending`、`/imports`、`/settings`，以及保留的 `/library`、`/duplicates`；未知路径回退到 `/dashboard`。FastAPI 现有 SPA 回退负责深链接。
 
-页面级状态也写入 URL query，便于刷新、复制链接和浏览器前进/后退恢复现场：媒体视图使用 `q`、`status`、`type`、`category`、`source`、`availability`、`year`、`genre`、`country`、`quality`、`codec`、`hdr`、`sort`、`page`、`pageSize` 和 `media`（选中作品/详情）；资源库使用 `q`、`group`、`resource_class`、`provider`、`availability`、`tmdb_status`、`year`、`tag`、`quality`、`channel`、`updated`、`sort`、`page`、`pageSize`、`group_id`（人物/合集分组）和 `resource`（来源详情）；入库记录使用 `status`。默认值不写入 query，筛选/搜索/翻页用替换历史记录，打开详情或分组用新增历史记录，这样后退可以关闭详情而不会产生大量筛选历史。
+页面级状态也写入 URL query，便于刷新、复制链接和浏览器前进/后退恢复现场：媒体视图使用 `q`、`status`、`type`、`category`、`source`、`availability`、`year`、`genre`、`country`、`quality`、`codec`、`hdr`、`sort`、`page`、`pageSize` 和 `media`（选中作品/详情）；资源库使用 `q`、`group`、`resource_class`、`media_type`、`provider`、`availability`、`tmdb_status`、`year`、`tag`、`quality`、`channel`、`updated`、`sort`、`page`、`pageSize`、`group_id`（人物/合集分组）、`group_page`（组内页码）和 `resource`（来源详情）；入库记录使用 `status`。默认值不写入 query，筛选/搜索/翻页用替换历史记录，打开详情或分组用新增历史记录，这样后退可以关闭详情而不会产生大量筛选历史。
 
 ## 4. 数据模型与标识规则
 
@@ -271,8 +277,8 @@ FastAPI 路由只在没有阻塞 I/O 时使用 `async def`；SQLite 查询、文
 | GET | `/api/media/{id}` | 作品详情、来源和候选 |
 | GET | `/api/series` | 系列列表：成员数、已匹配数、年份跨度、代表海报（前端页面已移除，接口保留） |
 | GET | `/api/series/{id}` | 系列详情：系列内的作品清单（含 TMDB 状态和来源数；前端页面已移除） |
-| GET | `/api/resources` | 来源列表；`resource_group=all/media/person/series/music/nsfw/other/unrecognized` 指定固定分类，其他参数用于类内筛选；人物页可附加 `aggregate=person`，合集页可附加 `aggregate=series`；`include_resources=false` 只返回分组头，来源在点开分组后加载 |
-| GET | `/api/resources/group` | 读取单个分组详情；`group_id=`、`aggregate=person/series` 及与列表一致的筛选参数，返回该分组的全部来源 |
+| GET | `/api/resources` | 来源列表，`resource_group=all/media/person/series/music/nsfw/other/unrecognized` 指定固定分类。`media_type=all/movie/tv` 按关联作品的影视类型筛选，口径与电影、剧集页一致，类型未知的来源仅在默认值 `all` 下保留。人物页可附加 `aggregate=person`，合集页可附加 `aggregate=series`。`include_resources=false` 只返回分组头，来源在点开分组后加载 |
+| GET | `/api/resources/group` | 读取单个分组详情；`group_id=`、`aggregate=person/series` 及与列表一致的筛选参数，省略 `page` 时兼容返回全部来源，传入 `page` 时按 `page_size` 分页（默认 50），分组统计仍覆盖全部命中来源 |
 | POST | `/api/tmdb/sync` | 批量匹配待处理作品 |
 | POST/GET | `/api/tmdb/sync/background` | 启动或查询网页批量匹配任务；同一数据库同时只运行一个任务 |
 | GET | `/api/ingestion/records` | 入库记录和今日数量；`status=` 按事件状态筛选，`q=` 搜索频道/原文/链接/媒体 |

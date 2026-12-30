@@ -37,7 +37,7 @@ import Re0PosterGrid from "./components/Re0PosterGrid";
 import Re0MovieDetail from "./components/Re0MovieDetail";
 import ResourceLibrary, { PersonResources, ResourceDetail } from "./components/ResourceLibrary";
 import ResourceFilterToolbar from "./components/ResourceFilterToolbar";
-import { isCurrentResource } from "./lib/resourceDetail";
+import { applyResourceResponse, isCurrentResource } from "./lib/resourceDetail";
 import { openOrCopyLink } from "./lib/links";
 import {
   RESOURCE_DEFAULTS,
@@ -86,12 +86,12 @@ export default function App() {
   const view = PATH_VIEWS[location.pathname] ?? DEFAULT_VIEW;
   const mediaFilterKey = useMemo(() => {
     const params = new URLSearchParams(searchParams);
-    ["q", "media", "resource", "group_id"].forEach((key) => params.delete(key));
+    ["q", "media", "resource", "group_id", "group_page"].forEach((key) => params.delete(key));
     return params.toString();
   }, [searchParams]);
   const resourceFilterKey = useMemo(() => {
     const params = new URLSearchParams(searchParams);
-    ["q", "media", "resource", "group_id"].forEach((key) => params.delete(key));
+    ["q", "media", "resource", "group_id", "group_page"].forEach((key) => params.delete(key));
     return params.toString();
   }, [searchParams]);
   const filters = useMemo(() => readMediaFilters(new URLSearchParams(mediaFilterKey), view), [mediaFilterKey, view]);
@@ -109,6 +109,7 @@ export default function App() {
   const mediaParam = readSelectionId(searchParams, "media");
   const resourceParam = readSelectionId(searchParams, "resource");
   const selectedGroupId = searchParams.get("group_id") || null;
+  const selectedGroupPage = Math.min(10000, readSelectionId(searchParams, "group_page") ?? 1);
   const [groupDetail, setGroupDetail] = useState(null);
   const [groupDetailLoading, setGroupDetailLoading] = useState(false);
   const [autoSelectedId, setAutoSelectedId] = useState(null);
@@ -252,6 +253,7 @@ export default function App() {
     q: debouncedSearch,
     resource_group: resourceFilters.group,
     resource_class: resourceFilters.resource_class,
+    media_type: resourceFilters.media_type,
     provider: resourceFilters.provider,
     availability: resourceFilters.availability,
     tmdb_status: resourceFilters.tmdb_status,
@@ -286,9 +288,12 @@ export default function App() {
     try {
       const result = await getResources(resourceParams, controller.signal);
       if (requestId !== mediaRequestRef.current) return;
-      if (result.page > result.pages) {
-        replaceParams((current) => withResourceFilters(current, { ...resourceFilters, page: result.pages }));
-        return;
+      if (result.page !== resourceFilters.page) {
+        replaceParams((current) => {
+          if (result.page === 1) current.delete("page");
+          else current.set("page", String(result.page));
+          return current;
+        });
       }
       setResourcePageData(result);
       setAutoSelectedResourceId((current) => {
@@ -337,14 +342,22 @@ export default function App() {
       setGroupDetailLoading(false);
       return undefined;
     }
-    if (groupDetail?.id === selectedGroupId) return undefined;
+    if (groupDetail?.id === selectedGroupId && groupDetail.page === selectedGroupPage
+        && groupDetail.params === resourceParams) return undefined;
     const controller = new AbortController();
     let active = true;
     setGroupDetailLoading(true);
-    getResourceGroup(selectedGroupId, resourceParams, controller.signal)
+    getResourceGroup(selectedGroupId, resourceParams, controller.signal, selectedGroupPage)
       .then((item) => {
         if (!active) return;
-        setGroupDetail(item);
+        if (item.page !== selectedGroupPage) {
+          replaceParams((current) => {
+            if (item.page === 1) current.delete("group_page");
+            else current.set("group_page", String(item.page));
+            return current;
+          });
+        }
+        setGroupDetail({ ...item, params: resourceParams });
         setAutoSelectedResourceId(item.resources?.[0]?.id ?? null);
         setError("");
       })
@@ -358,7 +371,7 @@ export default function App() {
       active = false;
       controller.abort();
     };
-  }, [groupDetail, resourceParams, selectedGroupId]);
+  }, [groupDetail, replaceParams, resourceParams, selectedGroupId, selectedGroupPage]);
 
   useEffect(() => {
     if (!selectedId || !DATA_VIEWS.has(view) || view === "resources" || isCatalogView(view)) {
@@ -422,7 +435,7 @@ export default function App() {
         event.preventDefault();
         searchRef.current?.focus();
       }
-      if (event.key === "Escape") closeDetails();
+      if (event.key === "Escape" && !event.defaultPrevented) closeDetails();
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
@@ -465,6 +478,7 @@ export default function App() {
         current.delete("media");
         current.delete("resource");
         current.delete("group_id");
+        current.delete("group_page");
         return current;
       }, { replace: true });
       return;
@@ -488,6 +502,7 @@ export default function App() {
       current.delete("media");
       current.delete("resource");
       current.delete("group_id");
+      current.delete("group_page");
       return current;
     });
     setAutoSelectedId(null);
@@ -496,7 +511,7 @@ export default function App() {
 
   const changeResourceFilters = useCallback((patch) => {
     const next = { ...resourceFilters, ...patch, page: patch.page ?? 1 };
-    replaceParams((current) => withResourceFilters(current, next));
+    replaceParams((current) => withResourceFilters(current, next, { keepGroup: Boolean(patch.sort) }));
     setAutoSelectedResourceId(null);
     setMobileInspectorOpen(false);
   }, [replaceParams, resourceFilters]);
@@ -646,27 +661,30 @@ export default function App() {
     try {
       setCheckingResourceId(resourceId);
       const item = await checkResource(resourceId);
-      setSelectedResource(item);
+      setSelectedResource((current) => applyResourceResponse(current, item));
       setNotice(item.availability_status === "available" ? "来源检查完成，分享可用。" : "来源检查完成，请查看当前状态。 ");
       await Promise.all([loadSummary(), loadResources(), loadResourceOptions()]);
     } catch (nextError) {
       setError(nextError.message);
     } finally {
-      setCheckingResourceId(null);
+      setCheckingResourceId((current) => current === resourceId ? null : current);
     }
   }, [loadResourceOptions, loadResources, loadSummary]);
 
-  const handleResourceUpdate = useCallback(async (values) => {
-    if (!selectedResourceId) return;
+  const handleResourceUpdate = useCallback(async (resourceId, values) => {
+    if (!isCurrentResource(selectedResource, selectedResourceId) || resourceId !== selectedResourceId) {
+      setError("当前资源已切换，请重新打开后编辑。");
+      return;
+    }
     try {
-      const item = await updateResource(selectedResourceId, values);
-      setSelectedResource(item);
+      const item = await updateResource(resourceId, values);
+      setSelectedResource((current) => applyResourceResponse(current, item));
       setNotice("资源信息已更新。 ");
       await Promise.all([loadSummary(), loadResources(), loadResourceOptions()]);
     } catch (nextError) {
       setError(nextError.message);
     }
-  }, [loadResourceOptions, loadResources, loadSummary, selectedResourceId]);
+  }, [loadResourceOptions, loadResources, loadSummary, selectedResource, selectedResourceId]);
 
   const handleResourceAction = useCallback(async (resourceId, action) => {
     try {
@@ -737,9 +755,20 @@ export default function App() {
     setAutoSelectedResourceId(null);
     replaceParams((current) => {
       current.set("group_id", groupId);
+      current.delete("group_page");
       current.delete("resource");
       return current;
     }, { replace: false });
+  }, [replaceParams]);
+
+  const changeGroupPage = useCallback((page) => {
+    replaceParams((current) => {
+      if (page === 1) current.delete("group_page");
+      else current.set("group_page", String(page));
+      current.delete("resource");
+      return current;
+    });
+    setMobileInspectorOpen(false);
   }, [replaceParams]);
 
   const closeGroup = useCallback(() => {
@@ -748,6 +777,7 @@ export default function App() {
     setAutoSelectedResourceId(null);
     replaceParams((current) => {
       current.delete("group_id");
+      current.delete("group_page");
       current.delete("resource");
       return current;
     });
@@ -900,8 +930,11 @@ export default function App() {
                   {activeGroup ? (
                     <PersonResources
                       group={activeGroup}
+                      sort={resourceFilters.sort}
+                      onSort={(sort) => changeResourceFilters({ sort })}
                       loading={groupDetailLoading}
                       onBack={closeGroup}
+                      onPageChange={changeGroupPage}
                       selectedId={selectedResourceId}
                       onSelect={selectResource}
                       onAction={handleResourceAction}
@@ -911,6 +944,8 @@ export default function App() {
                   ) : (
                     <ResourceLibrary
                       items={resourcePageData.items}
+                      sort={resourceFilters.sort}
+                      onSort={(sort) => changeResourceFilters({ sort })}
                       loading={loading}
                       grouped={resourcePageData.aggregated}
                       selectedId={selectedResourceId}

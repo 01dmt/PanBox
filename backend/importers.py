@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import re
 import unicodedata
+from decimal import Decimal
 from dataclasses import dataclass, field
 from typing import Iterable, Iterator, Optional
 from urllib.parse import quote, unquote, urlsplit, urlunsplit
@@ -25,6 +26,45 @@ ED2K_RE = re.compile(
     r"ed2k://\|file\|[^|]+\|\d+\|[A-Fa-f0-9]{32}\|/",
     re.IGNORECASE,
 )
+SHARE_SIZE_RE = re.compile(
+    r"^[^\w\r\n]*(?:(?:文件|资源|分享|总)?(?:体积|大小|容量)|(?:file[ \t]*)?size)"
+    r"[ \t]*[:：=][ \t]*约?[ \t]*(\d{1,19}(?:\.\d{1,6})?)[ \t]*"
+    r"((?a:B|字节|[KMGT]i?B|[MGT]))[ \t]*\r?$",
+    re.MULTILINE | re.IGNORECASE,
+)
+
+
+def share_size_key(url: str) -> str:
+    # 验证前可能会把单独一行的提取码拼入 URL，原文里的链接不一定带它。
+    return url.partition("?")[0].partition("#")[0].rstrip("，。；;）)")
+
+
+def parse_share_sizes(text: str) -> dict[str, int]:
+    """Match explicit size fields to shares, whether they precede or follow the link."""
+    fields = list(SHARE_SIZE_RE.finditer(text))
+    if not fields:
+        return {}
+    links = list(SHARE_URL_RE.finditer(text))
+    if len(links) != len(fields):
+        return {}
+    # 多链接只认重复的「体积、链接」或「链接、体积」排版，不把整包大小分给每条链接。
+    first, second = (fields, links) if fields[0].start() < links[0].start() else (links, fields)
+    if (any(a.start() > b.start() for a, b in zip(first, second))
+            or any(b.start() > a.start() for b, a in zip(second, first[1:]))):
+        return {}
+    sizes = {}
+    for link, field in zip(links, fields):
+        key = share_size_key(link.group())
+        if key in sizes:
+            return {}
+        amount, unit = field.groups()
+        exponent = "BKMGT".index(unit[0].upper()) if unit != "字节" else 0
+        size = round(Decimal(amount) * 1024 ** exponent)
+        if 0 < size <= 2**63 - 1:
+            sizes[key] = size
+    return sizes
+
+
 def canonical_share_url(value: str) -> str:
     """Drop an empty URL fragment so ``...?password=x#`` and ``...?password=x``
     identify the same 115 share.  A non-empty fragment selects a file/folder
@@ -67,7 +107,7 @@ SHARE_AUDIO_RE = re.compile(
     r"(?:\s*([0-9]+)(?:[.\s]+([0-9]+))?)?(?:[.\s]*(Atmos))?\b"
 )
 SHARE_EPISODE_RE = re.compile(r"(?i)\bS(\d{1,2})\s*E(\d{1,3})\b")
-SHARE_EPISODE_RANGE_RE = re.compile(r"(?i)\bE(\d{1,3})\s*[-~]\s*E(\d{1,4})\b")
+SHARE_EPISODE_RANGE_RE = re.compile(r"(?i)\b(?:S\d{1,2})?E(\d{1,3})\s*[-~]\s*E(\d{1,4})\b")
 # 「1-25集」「第3-18集」等同于 E01-E25；「全25集」表示第 1 到第 25 集（长番可到 4 位）。
 SHARE_EPISODE_SPAN_RE = re.compile(r"第?\s*(\d{1,4})\s*[-~至到]\s*(\d{1,4})\s*集")
 SHARE_EPISODE_TOTAL_RE = re.compile(r"全\s*(\d{1,4})\s*集")
@@ -807,6 +847,7 @@ def parse_share_line(
     access_context: str | None = None,
     person_context: str | None = None,
     channel_specific: bool = False,
+    message_sizes: dict[str, int] | None = None,
 ) -> Optional[ParsedSource]:
     raw = line.rstrip("\r\n")
     match = SHARE_URL_RE.search(raw)
@@ -861,6 +902,8 @@ def parse_share_line(
     else:
         provider = "115"
     source_url = canonical_share_url(url)
+    if message_sizes is None:
+        message_sizes = parse_share_sizes(f"{context or ''}\n{raw}")
     return ParsedSource(
         source_type=provider,
         provider=provider,
@@ -875,6 +918,7 @@ def parse_share_line(
         raw_label=str(details["title"]),
         raw_text=raw,
         url=source_url,
+        file_size=message_sizes.get(share_size_key(source_url)),
         season=details["season"],
         season_end=details.get("season_end"),
         episode=details["episode"],
@@ -913,6 +957,7 @@ def iter_share_sources(
     # 「⭐️ TMDB评分：6.8/10 https://www.themoviedb.org/tv/282326」这类官方链接
     # 通常不在标题行上，按消息级提取后附给每条来源；链接里的 /movie|tv/ 同时给出媒体类型。
     content_targets = extract_tmdb_targets(content)
+    message_sizes = parse_share_sizes(content)
     for index, line in enumerate(lines):
         match = SHARE_URL_RE.search(line)
         if not match:
@@ -931,6 +976,7 @@ def iter_share_sources(
             access_context=access_context,
             person_context=person_context,
             channel_specific=channel_specific,
+            message_sizes=message_sizes,
         )
         if parsed:
             if content_targets:

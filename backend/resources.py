@@ -1,26 +1,37 @@
 """Source-level resource queries and local management. No remote I/O during reads."""
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 import copy
 import json
 import re
+import sqlite3
 import threading
 from urllib.parse import urlsplit
 
-from .importers import normalize_title
+from .importers import parse_episode_span
 from .schema import connect, resolve_db_path
-from .repository import utc_now, QUALITY_GROUPS
+from .repository import QUALITY_GROUPS, _cached_read, _db_cache_token, _store_read_cache, utc_now
 from .resource_metadata import av_code, RESOURCE_CLASSES, AVAILABILITY, json_object, masked_url, access_code, redact
 from .resource_providers import provider_info, probe
 
 TMDB_STATUSES = {'matched': '已匹配', 'review': '待确认', 'not_found': '未找到', 'unrecognized': '未识别', 'error': '匹配错误'}
 RESOURCE_GROUPS = {'all', 'media', 'person', 'series', 'music', 'nsfw', 'other', 'unrecognized'}
+_SIZE_DIRECTIONS = {"size_desc": "DESC", "size_asc": "ASC"}
+_SOURCE_ORDERS = {
+    "updated_desc": "r.updated_at DESC,r.id DESC",
+    "title_asc": "r.raw_label COLLATE NOCASE,r.id DESC",
+    "checked_desc": "r.last_checked_at DESC,r.id DESC",
+    "created_desc": "r.created_at DESC,r.id DESC",
+    **{key: f"NULLIF(r.file_size, 0) {direction} NULLS LAST, r.id {direction}"
+       for key, direction in _SIZE_DIRECTIONS.items()},
+}
 _LOCK = threading.Lock()
 _CHECKS = set()
 LIST_FIELDS = """s.id,s.media_id,s.source_key,s.raw_label,s.filename,s.file_size,s.season,s.season_end,s.episode,
     s.quality,s.tags_json,s.resource_class,s.availability_status,s.last_checked_at,s.last_check_error,s.search_text,s.created_at,
     s.source_type,s.provider,s.metadata_json,s.url,
     m.title AS media_title,m.normalized_title AS media_normalized_title,m.tmdb_id,m.tmdb_media_type,m.tmdb_title,m.poster_path,m.resource_kind,
-    m.series_id,ms.title AS series_title,
+    m.media_type,m.series_id,ms.title AS series_title,
     CASE WHEN m.tmdb_status='matched' AND m.tmdb_id IS NOT NULL THEN 'matched'
          WHEN m.tmdb_status IN ('review','not_found','error') THEN m.tmdb_status ELSE 'unrecognized' END AS recognition_status,
     COALESCE(s.parsed_year,m.year,CAST(NULLIF(substr(m.release_date,1,4),'') AS INTEGER)) AS year,
@@ -53,56 +64,12 @@ DETAIL_CTE = 'WITH resource_sources AS (SELECT ' + DETAIL_FIELDS + """,
     (SELECT e.channel_name FROM ingestion_links l JOIN ingestion_events e ON e.id=l.ingestion_id
      WHERE l.source_key=s.source_key ORDER BY e.received_at DESC LIMIT 1) AS channel
     """ + BASE_FROM + RESOURCE_GROUP_SUFFIX
-# 分组列表只需要分组头和计数，不读取 s.*（尤其是不读取 1GB 级的 raw_text）。
-GROUP_FIELDS = """s.id,s.media_id,s.source_key,s.raw_label,s.filename,s.file_size,s.tags_json,s.resource_class,
-    s.availability_status,s.created_at,s.last_checked_at,s.source_type,s.provider,s.search_text,
-    m.title AS media_title,m.normalized_title AS media_normalized_title,m.series_id,ms.title AS series_title,
-    m.tmdb_id,m.tmdb_media_type,m.tmdb_title,m.poster_path,m.resource_kind,
-    CASE WHEN m.tmdb_status='matched' AND m.tmdb_id IS NOT NULL THEN 'matched'
-         WHEN m.tmdb_status IN ('review','not_found','error') THEN m.tmdb_status ELSE 'unrecognized' END AS recognition_status,
-    COALESCE(s.parsed_year,m.year,CAST(NULLIF(substr(m.release_date,1,4),'') AS INTEGER)) AS year,
-    COALESCE(s.last_checked_at,s.created_at) AS updated_at,
-    CASE WHEN s.source_type='ed2k' THEN 'ed2k' ELSE s.provider END AS provider_id"""
-GROUP_CTE = 'WITH resource_sources AS (SELECT ' + GROUP_FIELDS + ' ' + BASE_FROM + RESOURCE_GROUP_SUFFIX
-_MISS = object()
-_CACHE = {}
-_CACHE_LOCK = threading.Lock()
-_CACHE_LIMIT = 16
-
-
-def _cache_token(path):
-    """Use the main DB and WAL mtimes as a cheap cross-process cache version."""
-    try:
-        main = path.stat()
-        parts = [main.st_mtime_ns, main.st_size]
-        wal = path.with_name(path.name + '-wal')
-        if wal.exists():
-            wal_stat = wal.stat()
-            parts.extend([wal_stat.st_mtime_ns, wal_stat.st_size])
-        else:
-            parts.extend([0, 0])
-        return tuple(parts)
-    except OSError:
-        return None
-
-
-def _cache_get(kind, path, token):
-    if token is None:
-        return _MISS
-    with _CACHE_LOCK:
-        entry = _CACHE.get((kind, str(path)))
-        if entry and entry[0] == token:
-            return entry[1]
-    return _MISS
-
-
-def _cache_set(kind, path, token, value):
-    if token is None:
-        return
-    with _CACHE_LOCK:
-        if len(_CACHE) >= _CACHE_LIMIT:
-            _CACHE.pop(next(iter(_CACHE)))
-        _CACHE[(kind, str(path))] = (token, value)
+# Keys must agree with the normalized title persisted on every title edit.
+_GROUP_KEYS = {
+    "person": "'person-' || COALESCE(NULLIF(r.media_normalized_title,''), 'media-' || r.media_id)",
+    "series": """CASE WHEN r.series_id IS NOT NULL THEN 'series-' || r.series_id
+                 ELSE 'collection-' || COALESCE(NULLIF(r.media_normalized_title,''),r.media_id) END""",
+}
 
 
 def _tags(value):
@@ -113,14 +80,33 @@ def _tags(value):
         return []
 
 
-def _summary(row):
+def _source_episodes(row, metadata):
+    season, episode = row['season'], row['episode']
+    span = metadata.get('episode_range')
+    if (isinstance(span, list) and len(span) == 2 and all(type(n) is int for n in span)
+            and span[0] == episode and span[1] > span[0]):
+        return season, episode, span
+
+    # 旧分享可能只在缓存的标题首行保留 S01E05 或 S01E05-E08。
+    # 只补缺失值，不拿简介或同一消息的其他文件推断本来源集号。
+    context = metadata.get('context')
+    if (row['media_type'] == 'tv' and row['source_type'] != 'ed2k'
+            and row['season_end'] is None and isinstance(context, str)):
+        parsed = parse_episode_span(context.partition('\n')[0])
+        if parsed:
+            number, first, last = parsed
+            if season in (None, number) and episode in (None, first):
+                return number, first, [first, last] if last > first else None
+    return season, episode, None
+
+
+def _summary(row, metadata):
     """Return message-derived resource facts.
 
     Directory snapshots are no longer read: walking a 115 share needed up to a
     dozen requests each and mass access triggered 115 access restrictions, so
     PanBox relies on what the ingested message provided.
     """
-    metadata = json_object(row['metadata_json'])
     tags = metadata.get('quality_tags')
     return {
         'total_size': row['file_size'],
@@ -130,18 +116,22 @@ def _summary(row):
 
 
 def _present(row):
-    summary = _summary(row)
+    metadata = json_object(row['metadata_json'])
+    summary = _summary(row, metadata)
+    season, episode, span = _source_episodes(row, metadata)
+    if span:
+        summary['episode_range'] = span
     title = row['raw_label'] or row['filename'] or row['media_title'] or '未命名资源'
     # AV 番号是作品名本身；列表不要再用日文宣传语/带日期的文件名当标题。
     if row['resource_class'] == 'nsfw' and av_code(row['media_title']):
         title = row['media_title']
-    return {'id': row['id'], 'media_id': row['media_id'], 'title': redact(title),
+    return {'id': row['id'], 'media_id': row['media_id'], 'media_type': row['media_type'], 'title': redact(title),
             'filename': redact(row['filename']), 'resource_class': row['resource_class'],
             'person_name': redact(row['media_title']) if row['resource_class'] == 'person' else '', 'tags': _tags(row['tags_json']),
             'provider': provider_info(row['provider_id']), 'availability_status': row['availability_status'],
             'last_checked_at': row['last_checked_at'], 'last_check_error': redact(row['last_check_error']),
             'created_at': row['created_at'], 'updated_at': row['updated_at'], 'year': row['year'],
-            'quality': row['quality'], 'season': row['season'], 'season_end': row['season_end'], 'episode': row['episode'],
+            'quality': row['quality'], 'season': season, 'season_end': row['season_end'], 'episode': episode,
             'tmdb_status': row['recognition_status'], 'tmdb_id': row['tmdb_id'] if row['recognition_status']=='matched' else None,
             'tmdb_title': redact(row['tmdb_title']), 'poster_path': row['poster_path'] if row['recognition_status']=='matched' else None,
             'channel': redact(row['channel']), 'url_masked': masked_url(row['url']),
@@ -150,117 +140,129 @@ def _present(row):
             'has_access_code': bool(access_code(row['url'])), 'summary': summary}
 
 
-def _group_title(row):
-    title = row['raw_label'] or row['filename'] or row['media_title'] or '未命名资源'
-    if row['resource_class'] == 'nsfw' and av_code(row['media_title']):
-        title = row['media_title']
-    return redact(title)
-
-
-def _merge_group_row(row, item, group):
-    """把一行来源合并进分组头；item 只在需要完整来源字段时构建。"""
-    if item is not None:
-        group['resources'].append(item)
-    group['resource_count'] += 1
-    provider_id = item['provider']['id'] if item else row['provider_id']
-    provider_label = item['provider']['label'] if item else provider_info(row['provider_id'])['label']
-    provider_entry = group['provider_counts'].setdefault(
-        provider_id, {'id': provider_id, 'label': provider_label, 'count': 0})
-    provider_entry['count'] += 1
-    availability = item['availability_status'] if item else row['availability_status']
-    availability = availability if availability in group['availability_counts'] else 'unknown'
-    group['availability_counts'][availability] += 1
-    group['tags'] = sorted(set(group['tags']) | set(item['tags'] if item else _tags(row['tags_json'])))
-    if row['updated_at'] and (not group['updated_at'] or row['updated_at'] > group['updated_at']):
-        group['updated_at'] = row['updated_at']
-    if row['created_at'] and (not group['created_at'] or row['created_at'] > group['created_at']):
-        group['created_at'] = row['created_at']
-    total_size = item['summary'].get('total_size') if item else row['file_size']
-    if total_size:
-        group['summary']['total_size'] += total_size
-
-
-def _person_groups(rows, include_resources=True):
+def _group_page(db, predicate, args, aggregate, sort, page, page_size, include_resources, detail_page, detail_size):
+    """Page the group headers before loading metadata, channels or source details."""
+    key = _GROUP_KEYS[aggregate]
+    title = "MIN(media_title)" if aggregate == "person" else """
+        CASE WHEN MIN(media_title)=MAX(media_title) THEN MIN(media_title)
+             ELSE COALESCE(MAX(series_title), MIN(media_title)) END"""
+    order = "fold_title(title), gid" if sort == "title_asc" else "updated_at DESC, gid DESC"
+    if sort in _SIZE_DIRECTIONS:
+        direction = _SIZE_DIRECTIONS[sort]
+        # Carry the low-word sum before comparing the two halves. This also
+        # orders group totals that exceed SQLite's signed integer range.
+        order = (f"(size_hi + size_lo / 4294967296) {direction} NULLS LAST, "
+                 f"(size_lo % 4294967296) {direction}, gid {direction}")
+    db.create_function("fold_title", 1, lambda value: str(redact(value) or "").casefold())
+    # Both heads and providers consume the same narrow rows. Materialize once
+    # so searches and channel filters don't run twice for every source.
+    materialized = "MATERIALIZED" if sqlite3.sqlite_version_info >= (3, 35) else ""
+    # Split size sums keep totals exact above SQLite's signed 64-bit limit.
+    sql = COUNT_CTE + f""",
+        filtered AS {materialized} (
+            SELECT {key} AS gid, r.media_id, r.media_title, r.series_title, r.updated_at, r.created_at,
+                   r.provider_id, r.availability_status, NULLIF(r.file_size, 0) AS file_size, r.tags_json
+            FROM resources r WHERE {predicate}
+        ), heads AS (
+            SELECT gid, MIN(media_id) AS media_id, {title} AS title, COUNT(*) AS n,
+                   MAX(updated_at) AS updated_at, MAX(created_at) AS created_at,
+                   SUM(availability_status='available') AS available,
+                   SUM(availability_status='pending') AS pending,
+                   SUM(availability_status='invalid') AS invalid,
+                   SUM(file_size / 4294967296) AS size_hi, SUM(file_size % 4294967296) AS size_lo
+            FROM filtered GROUP BY gid
+        ), totals AS (
+            SELECT COUNT(*) AS total, SUM(n) AS source_total FROM heads
+        ), selected AS (
+            SELECT * FROM heads ORDER BY {order} LIMIT ?
+            OFFSET (SELECT MIN(?, ((total-1)/?)*?) FROM totals)
+        ), providers AS (
+            SELECT gid, provider_id, COUNT(*) AS provider_count,
+                   json_group_array(DISTINCT tags_json) AS tag_sets
+            FROM filtered WHERE gid IN (SELECT gid FROM selected)
+            GROUP BY gid, provider_id
+        )
+        SELECT * FROM selected JOIN providers USING (gid) CROSS JOIN totals
+        ORDER BY {order}, provider_id"""
     groups = {}
-    for row in rows:
-        item = _present(row) if include_resources else None
-        title = item['title'] if item else _group_title(row)
-        key = normalize_title(str(row['media_title'] or title)) or f"media-{row['media_id']}"
-        group = groups.get(key)
-        if group is None:
-            group = {
-                'id': f'person-{key}', 'media_id': row['media_id'],
-                'title': redact(row['media_title'] or title or '未命名人物'),
-                'resource_class': 'person', 'tags': [], 'resources': [],
-                'resource_count': 0, 'provider_counts': {},
-                'availability_counts': {'available': 0, 'pending': 0, 'invalid': 0, 'unknown': 0},
-                'updated_at': row['updated_at'], 'created_at': row['created_at'],
-                'summary': {'total_size': 0},
+    total = source_total = 0
+    for row in db.execute(sql, [*args, page_size, (page - 1) * page_size, page_size, page_size]):
+        total, source_total = row["total"], row["source_total"]
+        gid = row["gid"]
+        if gid not in groups:
+            counts = {k: row[k] or 0 for k in ("available", "pending", "invalid")}
+            counts["unknown"] = row["n"] - sum(counts.values())
+            groups[gid] = {
+                "id": gid, "media_id": row["media_id"], "title": redact(row["title"]),
+                "resource_class": "person" if aggregate == "person" else "collection",
+                "tags": set(), "resources": [], "resource_count": row["n"], "providers": [],
+                "availability_counts": counts, "updated_at": row["updated_at"], "created_at": row["created_at"],
+                "summary": {"total_size": (row["size_hi"] or 0) * 4294967296 + (row["size_lo"] or 0)},
             }
-            groups[key] = group
-        _merge_group_row(row, item, group)
+        group = groups[gid]
+        provider = provider_info(row["provider_id"])
+        group["providers"].append({"id": provider["id"], "label": provider["label"], "count": row["provider_count"]})
+        for tags in json.loads(row["tag_sets"]):
+            group["tags"].update(_tags(tags))
     for group in groups.values():
-        group['providers'] = list(group['provider_counts'].values())
-        del group['provider_counts']
-        if include_resources:
-            group['resources'].sort(key=lambda item: (item.get('updated_at') or '', item['id']), reverse=True)
-    return list(groups.values())
+        group["tags"] = sorted(group["tags"])
+    if groups and include_resources:
+        # Older clients omit pagination and still receive all members of the
+        # selected groups. The Web UI requests a single page of a single group.
+        query = CTE + f"""SELECT r.*, {key} AS gid FROM resources r WHERE {predicate}
+                         AND {key} IN (SELECT value FROM json_each(?))
+                         ORDER BY {_SOURCE_ORDERS[sort]}"""
+        params = [*args, json.dumps(list(groups))]
+        if detail_page is not None:
+            pages = max(1, (source_total + detail_size - 1) // detail_size)
+            current = min(max(1, detail_page), pages)
+            next(iter(groups.values())).update(page=current, pages=pages, page_size=detail_size)
+            query += " LIMIT ? OFFSET ?"
+            params.extend([detail_size, (current - 1) * detail_size])
+        for row in db.execute(query, params):
+            groups[row["gid"]]["resources"].append(_present(row))
+    pages = max(1, (total + page_size - 1) // page_size)
+    return {"items": list(groups.values()), "total": total, "source_total": source_total,
+            "page": min(page, pages), "pages": pages, "page_size": page_size, "aggregated": aggregate}
 
 
-def _series_groups(rows, include_resources=True):
-    """Aggregate collection sources into one 合集 row.
+def _resource_summary(db):
+    # Reuse the same classification CASE as the list, evaluated once per source.
+    result = dict.fromkeys(("total", "available", "pending", "invalid", "media", "person",
+                            "series", "music", "nsfw", "other", "unrecognized"), 0)
+    for row in db.execute(COUNT_CTE + """
+        SELECT resource_group, COUNT(*) AS total,
+               SUM(availability_status='available') AS available,
+               SUM(availability_status='pending') AS pending,
+               SUM(availability_status='invalid') AS invalid
+        FROM resources GROUP BY resource_group
+    """):
+        result[row["resource_group"]] = row["total"]
+        for key in ("total", "available", "pending", "invalid"):
+            result[key] += row[key] or 0
+    return result
 
-    RCTD 这类消息会把同一个系列拆成多条 media_items（年份/上下文不同），
-    但来源都属于同一个系列或同一个合集标题。资源库需要像人物一样先显示
-    一条合集，点开后再列出全部来源链接。
-    """
-    groups = {}
-    for row in rows:
-        item = _present(row) if include_resources else None
-        title = item['title'] if item else _group_title(row)
-        series_id = row['series_id']
-        if series_id is not None:
-            key = f"series-{series_id}"
-        else:
-            fallback = row['media_title'] or title
-            key = f"collection-{normalize_title(str(fallback)) or row['media_id']}"
-        group = groups.get(key)
-        if group is None:
-            group = {
-                'id': key, 'media_id': row['media_id'], 'title': '',
-                'resource_class': 'collection', 'tags': [], 'resources': [],
-                'resource_count': 0, 'provider_counts': {},
-                'availability_counts': {'available': 0, 'pending': 0, 'invalid': 0, 'unknown': 0},
-                'updated_at': row['updated_at'], 'created_at': row['created_at'],
-                'summary': {'total_size': 0}, '_titles': set(), '_series_title': row['series_title'],
-            }
-            groups[key] = group
-        _merge_group_row(row, item, group)
-        group['_titles'].add(str(row['media_title'] or title or '').strip())
-        if row['series_title']:
-            group['_series_title'] = row['series_title']
-    for group in groups.values():
-        titles = [title for title in group.pop('_titles') if title]
-        series_title = group.pop('_series_title', None)
-        # 同一系列所有成员共用同一个合集标题时（RCTD），直接用这个标题；
-        # 成员标题不同（指环王1/2/3）时退回系列名。
-        group['title'] = redact(titles[0] if len(titles) == 1 else (series_title or (titles[0] if titles else '未命名合集')))
-        group['providers'] = list(group['provider_counts'].values())
-        del group['provider_counts']
-        if include_resources:
-            group['resources'].sort(key=lambda item: (item.get('updated_at') or '', item['id']), reverse=True)
-    return list(groups.values())
 
-def list_resources(*, q='', resource_group='all', resource_class='all', provider='all', availability='all', tmdb_status='all', year='all', tag='',
+def list_resources(*, q='', resource_group='all', resource_class='all', media_type='all', provider='all', availability='all', tmdb_status='all', year='all', tag='',
                    quality='all', channel='all', updated='all', sort='updated_desc', page=1, page_size=30, aggregate=None,
-                   include_resources=True, group_id=None, db_path=None):
+                   include_resources=True, group_id=None, detail_page=None, detail_size=50, db_path=None):
     where, args = [], []
     if resource_group not in RESOURCE_GROUPS:
         raise ValueError('资源大类筛选值无效。')
-    if resource_group != 'all':
+    if resource_group in {'person', 'series'}:
+        # Direct equality also matches the partial index for group headers.
+        where.append('r.resource_class=?')
+        args.append('person' if resource_group == 'person' else 'collection')
+    elif resource_group != 'all':
         where.append('r.resource_group=?')
         args.append(resource_group)
-    for field, selected, choices in [('resource_class', resource_class, RESOURCE_CLASSES), ('availability_status', availability, AVAILABILITY), ('recognition_status', tmdb_status, TMDB_STATUSES)]:
+    group_clause_count = len(where)
+    for field, selected, choices in [
+        ('resource_class', resource_class, RESOURCE_CLASSES),
+        ('media_type', media_type, {'movie', 'tv'}),
+        ('availability_status', availability, AVAILABILITY),
+        ('recognition_status', tmdb_status, TMDB_STATUSES),
+    ]:
         if selected != 'all':
             if selected not in choices:
                 raise ValueError('资源筛选值无效。')
@@ -315,91 +317,75 @@ def list_resources(*, q='', resource_group='all', resource_class='all', provider
                   AND t.id=em.text_id AND t.text LIKE ? ESCAPE '\\'))""")
         args.extend([needle]*7)
     predicate = ' AND '.join(where) or '1=1'
-    orders = {'updated_desc':'r.updated_at DESC,r.id DESC', 'title_asc':'r.raw_label COLLATE NOCASE,r.id DESC',
-              'checked_desc':'r.last_checked_at DESC,r.id DESC', 'created_desc':'r.created_at DESC,r.id DESC'}
-    if sort not in orders: raise ValueError('排序方式无效。')
+    if sort not in _SOURCE_ORDERS: raise ValueError('排序方式无效。')
     page_size = max(10,min(int(page_size),100)); page = max(1,int(page))
     if aggregate not in {None, '', 'person', 'series'} or (aggregate == 'person' and resource_group != 'person') or (aggregate == 'series' and resource_group != 'series'):
         raise ValueError('资源聚合方式无效。')
     if group_id is not None and (not isinstance(group_id, str) or not group_id or len(group_id) > 500):
         raise ValueError('资源分组标识无效。')
     if group_id:
-        # 分组详情直接按分组键过滤，避免为了一个 5 条资源的人物取回 1 万条来源。
-        group_where = None
-        if group_id.startswith('person-'):
-            key = group_id[7:]
-            if key.startswith('media-') and key[6:].isdigit():
-                group_where = ('r.media_id=?', [int(key[6:])])
-            else:
-                group_where = ('r.media_normalized_title=?', [key])
-        elif group_id.startswith('series-') and group_id[7:].isdigit():
-            group_where = ('r.series_id=?', [int(group_id[7:])])
-        elif group_id.startswith('collection-'):
-            group_where = ('r.series_id IS NULL AND r.media_normalized_title=?', [group_id[11:]])
-        if group_where:
-            predicate = '(' + predicate + ') AND ' + group_where[0]
-            args.extend(group_where[1])
+        if not aggregate:
+            raise ValueError("缺少资源分组类型。")
+        # Give SQLite the indexed columns as well as the full computed key.
+        if group_id.startswith("person-") and not group_id.startswith("person-media-"):
+            predicate += " AND r.media_normalized_title=?"
+            args.append(group_id[7:])
+        elif group_id.startswith("series-") and group_id[7:].isascii() and group_id[7:].isdigit():
+            predicate += " AND r.series_id=?"
+            args.append(group_id[7:])
+        elif group_id.startswith("collection-"):
+            predicate += " AND r.series_id IS NULL"
+            if not group_id[11:].isdigit():
+                predicate += " AND r.media_normalized_title=?"
+                args.append(group_id[11:])
+        predicate += " AND " + _GROUP_KEYS[aggregate] + "=?"
+        args.append(group_id)
+    if detail_page is not None and (not group_id or not 1 <= detail_size <= 100):
+        raise ValueError("分组分页参数无效。")
     path = resolve_db_path(db_path)
-    token = _cache_token(path)
-    cached_summary = _cache_get('summary', path, token)
-    # 分组头只需要来源字段，不需要 channel；分组详情才构建完整来源。
-    row_cte = GROUP_CTE if aggregate and not include_resources else CTE
-    with connect(path) as db:
+    token = _db_cache_token(path)
+    summary = _cached_read("resource_summary", path, token)
+    with closing(connect(path)) as db:
         db.execute('BEGIN')
-        if terms:
-            # 搜索通常是高选择性的：用窗口计数把 COUNT 和当前页合并成一次扫描。
-            # 普通列表不这样做，COUNT(*) OVER() 会强制为全部 4 万多行计算 channel。
-            if aggregate:
-                rows = db.execute(row_cte + 'SELECT *, COUNT(*) OVER() AS __total FROM resources r WHERE '+predicate
-                                  + ' ORDER BY '+orders[sort]+' LIMIT -1', args).fetchall()
-                source_total = int(rows[0]['__total']) if rows else 0
+        if summary is not None:
+            # Pin the same snapshot for pagination before trusting cached totals.
+            db.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+            if token != _db_cache_token(path):
+                summary = None
+        if summary is None:
+            summary = _resource_summary(db)
+            _store_read_cache("resource_summary", path, token, summary)
+        if aggregate:
+            grouped = _group_page(db, predicate, args, aggregate, sort, page, page_size,
+                                  include_resources, detail_page, detail_size)
+        else:
+            rows = []
+            if terms:
+                rows = db.execute(CTE + 'SELECT *, COUNT(*) OVER() AS __total FROM resources r WHERE ' + predicate
+                                  + ' ORDER BY ' + _SOURCE_ORDERS[sort] + ' LIMIT ? OFFSET ?',
+                                  [*args, page_size, (page - 1) * page_size]).fetchall()
+            if rows:
+                source_total = int(rows[0]['__total'])
+            elif terms and page == 1:
+                source_total = 0
             else:
-                rows = db.execute(row_cte + 'SELECT *, COUNT(*) OVER() AS __total FROM resources r WHERE '+predicate
-                                  + ' ORDER BY '+orders[sort]+' LIMIT ? OFFSET ?',
-                                  [*args, page_size, (page-1)*page_size]).fetchall()
-                if rows:
-                    source_total = int(rows[0]['__total'])
-                elif page > 1:
-                    source_total = db.execute(COUNT_CTE + 'SELECT COUNT(*) FROM resources r WHERE '+predicate, args).fetchone()[0]
+                if len(where) == group_clause_count:
+                    source_total = summary['total' if resource_group == 'all' else resource_group]
                 else:
-                    source_total = 0
-        else:
-            source_total = db.execute(COUNT_CTE + 'SELECT COUNT(*) FROM resources r WHERE '+predicate,args).fetchone()[0]
-            fetch_limit = source_total if aggregate else page_size
-            rows=db.execute(row_cte+'SELECT * FROM resources r WHERE '+predicate+' ORDER BY '+orders[sort]+' LIMIT ? OFFSET ?', [*args,fetch_limit,(0 if aggregate else (page-1)*page_size)]).fetchall()
-        if cached_summary is _MISS:
-            summary=dict(db.execute(COUNT_CTE + """
-                SELECT COUNT(*) AS total,
-                       COALESCE(SUM(availability_status='available'),0) AS available,
-                       COALESCE(SUM(availability_status='pending'),0) AS pending,
-                       COALESCE(SUM(availability_status='invalid'),0) AS invalid,
-                       COALESCE(SUM(resource_group='media'),0) AS media,
-                       COALESCE(SUM(resource_group='person'),0) AS person,
-                       COALESCE(SUM(resource_group='series'),0) AS series,
-                       COALESCE(SUM(resource_group='music'),0) AS music,
-                       COALESCE(SUM(resource_group='nsfw'),0) AS nsfw,
-                       COALESCE(SUM(resource_group='other'),0) AS other,
-                       COALESCE(SUM(resource_group='unrecognized'),0) AS unrecognized
-                FROM resources
-            """).fetchone())
-        else:
-            summary = dict(cached_summary)
-    if cached_summary is _MISS:
-        _cache_set('summary', path, token, summary)
+                    source_total = db.execute(COUNT_CTE + 'SELECT COUNT(*) FROM resources r WHERE ' + predicate, args).fetchone()[0]
+                page = min(page, max(1, (source_total + page_size - 1) // page_size))
+                if source_total and not where and sort in _SIZE_DIRECTIONS:
+                    # Walk the size index for the offset, then join only the selected page.
+                    order = _SOURCE_ORDERS[sort]
+                    rows = db.execute(CTE + f"""SELECT * FROM resources r WHERE r.id IN (
+                        SELECT r.id FROM source_records r ORDER BY {order} LIMIT ? OFFSET ?
+                    ) ORDER BY {order}""", (page_size, (page - 1) * page_size)).fetchall()
+                elif source_total:
+                    rows = db.execute(CTE + 'SELECT * FROM resources r WHERE ' + predicate
+                                      + ' ORDER BY ' + _SOURCE_ORDERS[sort] + ' LIMIT ? OFFSET ?',
+                                      [*args, page_size, (page - 1) * page_size]).fetchall()
     if aggregate:
-        grouped = _series_groups(rows, include_resources) if aggregate == 'series' else _person_groups(rows, include_resources)
-        if group_id:
-            grouped = [item for item in grouped if item['id'] == group_id]
-        if sort == 'title_asc':
-            grouped.sort(key=lambda item: item['title'].casefold())
-        elif sort in {'created_desc', 'updated_desc', 'checked_desc'}:
-            grouped.sort(key=lambda item: (item['updated_at'] or '', item['id']), reverse=True)
-        total = len(grouped)
-        pages = max(1, (total + page_size - 1) // page_size)
-        page = min(page, pages)
-        start = (page - 1) * page_size
-        return {'items': grouped[start:start + page_size], 'total': total, 'source_total': source_total,
-                'page': page, 'pages': pages, 'page_size': page_size, 'summary': summary, 'aggregated': aggregate}
+        return {**grouped, "summary": summary}
     total = source_total
     pages=max(1,(total+page_size-1)//page_size);page=min(page,pages)
     return {'items':[_present(r) for r in rows], 'total':total,'page':page,'pages':pages,'page_size':page_size,'summary':summary}
@@ -410,10 +396,11 @@ def get_resource(resource_id, db_path=None):
         row = db.execute(DETAIL_CTE+'SELECT * FROM resources WHERE id=?',(resource_id,)).fetchone()
         if row is None: return None
         result=_present(row)
-        messages=db.execute("""SELECT DISTINCT e.id,e.channel_name,e.message_url,e.raw_text,e.received_at,l.status AS link_status
+        messages=db.execute("""SELECT DISTINCT e.id,e.service,e.channel_name,e.channel_username,e.message_url,
+                   e.published_at,e.received_at,e.raw_text,l.status AS link_status
             FROM ingestion_links l
             JOIN ingestion_events e ON e.id=l.ingestion_id WHERE l.source_key=? ORDER BY e.received_at DESC""", (row['source_key'],)).fetchall()
-        related=db.execute(DETAIL_CTE+'SELECT * FROM resources WHERE media_id=? AND id!=? ORDER BY id DESC LIMIT 30',(row['media_id'],resource_id)).fetchall() if row['recognition_status']=='matched' else []
+        related=db.execute(CTE+'SELECT * FROM resources WHERE media_id=? AND id!=? ORDER BY id DESC LIMIT 30',(row['media_id'],resource_id)).fetchall() if row['recognition_status']=='matched' else []
     # 一条来源只归属「真正把它发出来的那条消息」；同一个链接被别的投稿重复发过时
     # 单独放在 repeat_messages 里，避免把 115 分享和 ed2k 文件的出处混成一锅。
     deliveries=[m for m in messages if m['link_status']=='inserted']
@@ -424,7 +411,8 @@ def get_resource(resource_id, db_path=None):
     present=lambda rows:[{k:redact(m[k]) for k in m.keys() if k!='link_status'} for m in rows]
     # 详情是管理员接口，保留完整 url 作为唯一「完整链接」字段；访问码不再单独
     # 明文返回，需要时由 /api/resources/{id}/access 显式取得（写入审计日志）。
-    result.update(url=row['url'], notes=redact(row['notes']), original_messages=present(deliveries),
+    result.update(url=row['url'], notes=redact(row['notes']), media_title=redact(row['media_title']),
+                  original_messages=present(deliveries),
                   repeat_messages=present(repeats),
                   raw_text=redact(row['raw_text']), related_sources=[_present(r) for r in related])
     return result
@@ -432,18 +420,19 @@ def get_resource(resource_id, db_path=None):
 
 def get_resource_filters(db_path=None):
     path = resolve_db_path(db_path)
-    token = _cache_token(path)
-    cached = _cache_get('filters', path, token)
-    if cached is not _MISS:
-        return copy.deepcopy(cached)
-    with connect(path) as db:
+    token = _db_cache_token(path)
+    cached = _cached_read("resource_filters", path, token)
+    if cached is not None:
+        return cached
+    with closing(connect(path)) as db:
+        db.execute("BEGIN")
         providers=[r[0] for r in db.execute("SELECT DISTINCT CASE WHEN source_type='ed2k' THEN 'ed2k' ELSE provider END FROM source_records")]
         years=[r[0] for r in db.execute(COUNT_CTE+'SELECT DISTINCT year FROM resources WHERE year IS NOT NULL ORDER BY year DESC')]
         tags=[r[0] for r in db.execute("SELECT DISTINCT j.value FROM source_records s,json_each(CASE WHEN json_valid(s.tags_json) THEN s.tags_json ELSE '[]' END) j WHERE j.type='text' ORDER BY j.value")]
         channels=[r[0] for r in db.execute("SELECT DISTINCT e.channel_name FROM ingestion_events e JOIN ingestion_links l ON l.ingestion_id=e.id JOIN source_records s ON s.source_key=l.source_key WHERE e.channel_name IS NOT NULL AND e.channel_name!='' ORDER BY e.channel_name")]
     result = {'providers':[provider_info(p) for p in sorted(providers)], 'resource_classes':RESOURCE_CLASSES,'availability':AVAILABILITY,
               'tmdb_statuses':TMDB_STATUSES,'years':years,'tags':tags,'channels':channels}
-    _cache_set('filters', path, token, result)
+    _store_read_cache("resource_filters", path, token, result)
     return copy.deepcopy(result)
 
 

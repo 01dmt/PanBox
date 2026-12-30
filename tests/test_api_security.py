@@ -480,6 +480,44 @@ class CredentialScopeTests(ApiSecurityTestCase):
 
 
 class SensitiveResponseTests(ApiSecurityTestCase):
+    def test_resource_media_type_applies_to_list_and_group_endpoints(self):
+        with sqlite3.connect(self.database) as db:
+            db.execute("UPDATE source_records SET resource_class='person'")
+        group = {"resource_group": "person", "aggregate": "person"}
+        for path, extra in (("/api/resources", {}), ("/api/resources", group),
+                            ("/api/resources/group", {**group, "group_id": "person-测试作品"})):
+            with self.subTest(path=path, params=extra):
+                def read(kind):
+                    return self.call("GET", path, headers=admin_headers(TOKEN), query={**extra, "media_type": kind})
+
+                self.assertEqual(read("series").status_code, 400)
+                movie = read("movie")
+                self.assertEqual(movie.status_code, 200, movie.text)
+                tv = read("tv")
+                if "group_id" in extra:
+                    self.assertEqual(movie.json()["resources"][0]["media_type"], "movie")
+                    self.assertEqual(tv.status_code, 404)
+                else:
+                    self.assertEqual(movie.json()["total"], 1)
+                    self.assertEqual(tv.json()["total"], 0)
+
+    def test_group_endpoint_supports_member_paging_and_legacy_full_read(self):
+        with sqlite3.connect(self.database) as db:
+            db.execute("UPDATE source_records SET resource_class='person'")
+            db.execute("""INSERT INTO source_records(media_id,source_type,source_key,raw_label,raw_text,url,
+                       resource_class,created_at) VALUES(1,'115','other','测试','原文','https://115.com/s/b','person','2026')""")
+        for page, count in ((None, 2), (1, 1), (3, 1)):
+            query = {"group_id": "person-测试作品", "aggregate": "person"}
+            if page:
+                query.update(page=page, page_size=1)
+            response = self.call("GET", "/api/resources/group", headers=admin_headers(TOKEN), query=query)
+            self.assertEqual(response.status_code, 200)
+            item = response.json()
+            self.assertEqual(len(item["resources"]), count)
+            self.assertEqual(item["resource_count"], 2)
+            self.assertEqual(item.get("page"), min(page, 2) if page else None)
+
+
     def test_media_detail_get_is_local_read_only(self):
         """Opening TV details must not refresh seasons or mutate SQLite."""
         with sqlite3.connect(self.database) as connection:

@@ -17,27 +17,29 @@ from .collection_markers import COLLECTION_RE
 from .telegram_avatar import cache_channel_avatar, cached_channel_avatar, normalize_channel_username
 
 
+_DASHBOARD_CACHE_SECONDS = 30
 _READ_CACHE_LOCK = threading.Lock()
 _READ_CACHE: dict[tuple[str, str, int], tuple[tuple[int, ...], dict[str, Any]]] = {}
 
 
-def _db_cache_token(path: Path) -> tuple[int, ...] | None:
-    """Cheap cross-process read-cache version based on SQLite/WAL changes."""
+def _db_cache_token(path: Path, *, dashboard: bool = False) -> tuple[int, ...] | None:
+    """The dashboard's calendar and yesterday cutoff advance even on an idle DB."""
     try:
         stat = path.stat()
         wal = path.with_name(path.name + "-wal")
         wal_stat = wal.stat() if wal.exists() else None
-        return (
-            stat.st_mtime_ns, stat.st_size,
-            wal_stat.st_mtime_ns if wal_stat else 0,
-            wal_stat.st_size if wal_stat else 0,
-        )
+        token = (stat.st_ino, stat.st_mtime_ns, stat.st_size)
+        if wal_stat and wal_stat.st_size:
+            token += (wal_stat.st_ino, wal_stat.st_mtime_ns, wal_stat.st_size)
+        if dashboard:
+            now = datetime.now().astimezone()
+            token += (now.toordinal(), int(now.timestamp()) // _DASHBOARD_CACHE_SECONDS)
+        return token
     except OSError:
         return None
 
 
-def _cached_read(kind: str, path: Path, days: int = 0):
-    token = _db_cache_token(path)
+def _cached_read(kind: str, path: Path, token: tuple[int, ...] | None, days: int = 0):
     if token is None:
         return None
     with _READ_CACHE_LOCK:
@@ -47,9 +49,9 @@ def _cached_read(kind: str, path: Path, days: int = 0):
     return None
 
 
-def _store_read_cache(kind: str, path: Path, value: dict[str, Any], days: int = 0) -> None:
-    token = _db_cache_token(path)
-    if token is None:
+def _store_read_cache(kind: str, path: Path, token: tuple[int, ...] | None, value: dict[str, Any], days: int = 0) -> None:
+    # Never label a snapshot with a newer write or time window.
+    if token is None or token != _db_cache_token(path, dashboard=kind == "dashboard"):
         return
     with _READ_CACHE_LOCK:
         if len(_READ_CACHE) >= 16:
@@ -486,7 +488,8 @@ def _refresh_duplicate_source(
     connection.execute(
         """
         UPDATE source_records
-        SET media_id = ?, raw_label = ?, season = ?, season_end = ?, episode = ?, parsed_year = ?,
+        SET media_id = ?, raw_label = ?, file_size = COALESCE(file_size, ?),
+            season = ?, season_end = ?, episode = ?, parsed_year = ?,
             quality = ?, codec = ?, hdr = ?, audio = ?, release_group = ?, metadata_json = ?,
             resource_class = CASE WHEN ? = 'person' THEN 'person' ELSE resource_class END
         WHERE id = ?
@@ -494,6 +497,7 @@ def _refresh_duplicate_source(
         (
             media_id,
             source.raw_label,
+            source.file_size,
             source.season,
             source.season_end,
             source.episode,
@@ -682,12 +686,20 @@ def import_file(
     )
 
 
+# Split at 32 bits to keep both sums in SQLite integer range even when
+# the combined size exceeds 2^63. Python recombines them without rounding.
+def _source_bytes(row: sqlite3.Row) -> int:
+    return (int(row["size_hi"] or 0) << 32) + int(row["size_lo"] or 0)
+
+
 def get_stats(db_path: str | Path | None = None) -> dict[str, Any]:
     path = resolve_db_path(db_path)
-    cached = _cached_read("stats", path)
+    token = _db_cache_token(path)
+    cached = _cached_read("stats", path, token)
     if cached is not None:
         return cached
-    with connect(db_path) as connection:
+    with connect(path) as connection:
+        connection.execute("BEGIN")
         media = connection.execute(
             """
             WITH source_facts AS (
@@ -732,7 +744,7 @@ def get_stats(db_path: str | Path | None = None) -> dict[str, Any]:
                 SUM(source_type = '123') AS share_123,
                 SUM(source_type = 'guangya') AS share_guangya,
                 SUM(source_type = 'ed2k') AS ed2k,
-                SUM(file_size) AS bytes
+                SUM(file_size / 4294967296) AS size_hi, SUM(file_size % 4294967296) AS size_lo
             FROM source_records
             """
         ).fetchone()
@@ -762,13 +774,13 @@ def get_stats(db_path: str | Path | None = None) -> dict[str, Any]:
             "share_123": int(sources["share_123"] or 0),
             "share_guangya": int(sources["share_guangya"] or 0),
             "ed2k": int(sources["ed2k"] or 0),
-            "bytes": int(sources["bytes"] or 0),
+            "bytes": _source_bytes(sources),
             "providers": [{"id": row["provider_id"], "count": int(row["total"] or 0)} for row in provider_rows],
         },
         "multi_source": int(duplicates["total"] or 0),
         "imports": int(imports["total"] or 0),
     }
-    _store_read_cache("stats", path, result)
+    _store_read_cache("stats", path, token, result)
     return result
 
 
@@ -793,11 +805,12 @@ def _dashboard_avatar_url(username: str | None) -> str | None:
 def get_dashboard_overview(db_path: str | Path | None = None, days: int = 30) -> dict[str, Any]:
     path = resolve_db_path(db_path)
     days = min(max(int(days), 7), 90)
-    cached = _cached_read("dashboard", path, days)
+    token = _db_cache_token(path, dashboard=True)
+    cached = _cached_read("dashboard", path, token, days)
     if cached is not None:
         return cached
     result = _get_dashboard_overview_uncached(path, days)
-    _store_read_cache("dashboard", path, result, days)
+    _store_read_cache("dashboard", path, token, result, days)
     return result
 
 
@@ -822,6 +835,7 @@ def _get_dashboard_overview_uncached(db_path: str | Path | None = None, days: in
     same_time = local_now.strftime("%H:%M:%S")
 
     with connect(db_path) as connection:
+        connection.execute("BEGIN")
         today_counts = _dashboard_event_counts(connection.execute(
             """
             SELECT COUNT(*) AS received,
@@ -883,7 +897,7 @@ def _get_dashboard_overview_uncached(db_path: str | Path | None = None, days: in
         sources = connection.execute(
             """
             SELECT COUNT(*) AS total,
-                   COALESCE(SUM(file_size), 0) AS bytes,
+                   SUM(file_size / 4294967296) AS size_hi, SUM(file_size % 4294967296) AS size_lo,
                    COALESCE(SUM(created_at >= ? AND created_at < ?), 0) AS added_today
             FROM source_records
             """,
@@ -1039,7 +1053,7 @@ def _get_dashboard_overview_uncached(db_path: str | Path | None = None, days: in
         },
         "sources": {
             "total": int(sources["total"] or 0),
-            "bytes": int(sources["bytes"] or 0),
+            "bytes": _source_bytes(sources),
             "added_today": int(sources["added_today"] or 0),
             "providers": provider_rows,
         },

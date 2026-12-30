@@ -1,9 +1,11 @@
 import json
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import Mock, patch
 
-from backend.importers import ParsedSource, iter_share_sources
+from backend.importers import ParsedSource, iter_share_sources, iter_sources
 from backend.repository import import_content
 from backend.resource_metadata import av_code, infer_class, source_resource_kind
 from backend.repository import get_media, get_stats, list_media, pending_media_ids
@@ -42,6 +44,108 @@ class ResourceQueryTests(unittest.TestCase):
         self.assertEqual(result["items"][0]["provider"]["id"], "115")
         self.assertEqual(result["items"][0]["availability_status"], "available")
 
+    def test_share_sizes_backfill_from_original_delivery_or_import_heading_only_once(self):
+        with connect(self.db) as db:
+            db.execute("DELETE FROM schema_migrations WHERE name='source_share_sizes_v1'")
+            for status, amount in [("inserted", "2.03"), ("duplicate", "9.87")]:
+                db.execute("""INSERT INTO ingestion_events(id,event_id,raw_text,received_at)
+                              VALUES (?,?,?,'2026')""",
+                           (status, status, f"标题\nhttps://115.com/s/movie\n📁大小: {amount}G"))
+                db.execute("""INSERT INTO ingestion_links(ingestion_id,source_key,provider,source_type,url,status)
+                              VALUES (?,'115:movie','115','share','local',?)""", (status, status))
+            db.execute("UPDATE source_records SET metadata_json=? WHERE id=2",
+                       (json.dumps({"context": "标题\n💾 分享大小：1.32 GB"}),))
+        init_db(self.db)
+        items = list_resources(db_path=self.db)["items"]
+        self.assertEqual({r["id"]: r["summary"]["total_size"] for r in items},
+                         {1: 2179695903, 2: 1417339208})
+        self.assertEqual(get_resource(1, self.db)["summary"]["total_size"], 2179695903)
+        with connect(self.db) as db:
+            db.execute("UPDATE source_records SET file_size=NULL WHERE id=2")
+        init_db(self.db)
+        self.assertIsNone(get_resource(2, self.db)["summary"]["total_size"])
+
+    def test_reimport_fills_missing_size_but_does_not_overwrite_existing_bytes(self):
+        for size in ("", "大小：64 MB", "大小：2 GB"):
+            import_content(f"电影 (2026)\n{size}\nhttps://115.com/s/sample", "size.txt", db_path=self.db)
+        with connect(self.db) as db:
+            db.execute("DELETE FROM schema_migrations WHERE name='source_share_sizes_v1'")
+        init_db(self.db)
+        self.assertEqual(get_resource(3, self.db)["summary"]["total_size"], 64 * 1024**2)
+
+    def test_same_show_keeps_per_source_episodes_in_list_and_detail(self):
+        for index, label in enumerate(("S01E05", "第6-8集 / 全30集", "S02E01-E03")):
+            text = (f"📺 剧集：心诉 (2026) {label}\n"
+                    "⭐ TMDB评分：9.5/10 https://www.themoviedb.org/tv/279405\n"
+                    "🎞 版本：2160p iQIYI WEB-DL H.265 DDP 5.1\n"
+                    f"🔗 链接：点击保存到光鸭云盘\nhttps://www.guangyapan.com/s/test-{index}")
+            sources = list(iter_sources(text, channel="光鸭云盘影视热更频道"))
+            import_content(text, "episode.txt", db_path=self.db, parsed_sources=sources)
+        with connect(self.db) as db:
+            db.execute("""UPDATE media_items SET tmdb_status='matched', tmdb_id=279405,
+                          tmdb_media_type='tv', tmdb_title='心诉' WHERE title='心诉'""")
+
+        def episodes(items):
+            return sorted((r["season"], r["episode"], r["summary"].get("episode_range")) for r in items)
+
+        items = list_resources(media_type="tv", db_path=self.db)["items"]
+        self.assertEqual([r["title"] for r in items], ["心诉"] * 3)
+        self.assertEqual(episodes(items), [(1, 5, None), (1, 6, [6, 8]), (2, 1, [1, 3])])
+        detail = get_resource(next(r["id"] for r in items if r["episode"] == 5), self.db)
+        self.assertEqual(episodes([detail, *detail["related_sources"]]), episodes(items))
+
+    def test_legacy_share_uses_only_consistent_episode_evidence_from_its_heading(self):
+        text = "📺 剧集：心诉 (2026) S01E05\nhttps://www.guangyapan.com/s/legacy"
+        import_content(text, "legacy.txt", db_path=self.db)
+        cases = [
+            ("心诉 (2026) S01E05", None, (5, None)),
+            ("心诉 (2026) S01E05-E08", 5, (5, [5, 8])),
+            ("心诉 (2026) S01E05-E08", 9, (9, None)),
+            ("心诉 (2026)\n简介：参见 S01E05", None, (None, None)),
+        ]
+        for heading, stored, expected in cases:
+            with self.subTest(heading=heading, episode=stored):
+                with connect(self.db) as db:
+                    db.execute("UPDATE source_records SET episode=?, metadata_json=? WHERE provider='guangya'",
+                               (stored, json.dumps({"context": heading})))
+                item, = list_resources(media_type="tv", db_path=self.db)["items"]
+                self.assertEqual((item["episode"], item["summary"].get("episode_range")), expected)
+                self.assertNotIn("context", item["summary"])
+
+    def test_media_type_filters_sources_before_count_and_pagination(self):
+        with connect(self.db) as db:
+            db.execute("""INSERT INTO media_items(title,normalized_title,media_type,tmdb_status,
+                          tmdb_id,tmdb_media_type,created_at,updated_at)
+                          VALUES ('新剧','新剧','tv','matched',55,'tv','2026','2026')""")
+            db.execute("""UPDATE media_items SET tmdb_status='matched',tmdb_id=42,tmdb_media_type='movie'
+                          WHERE media_type='movie'""")
+            for i, provider in enumerate(["123"] * 11 + ["115"]):
+                db.execute("""INSERT INTO source_records(media_id,source_type,provider,source_key,raw_label,
+                              raw_text,url,resource_class,created_at)
+                              SELECT id,?,?,?,'新剧','测试','https://example.invalid','media','2026'
+                              FROM media_items WHERE media_type='tv'""", (provider, provider, f"tv-{i}"))
+        baseline = list_resources(resource_group="media", db_path=self.db)
+        self.assertEqual(baseline["total"], 13)
+        result = list_resources(resource_group="media", media_type="tv", provider="123",
+                                page=99, page_size=10, db_path=self.db)
+        self.assertEqual((result["total"], result["pages"], result["page"]), (11, 2, 2))
+        self.assertEqual(len(result["items"]), 1)
+        self.assertEqual(result["summary"], baseline["summary"])
+        self.assertEqual(result["items"][0]["media_type"], "tv")
+        self.assertEqual(result["items"][0]["provider"]["id"], "123")
+        self.assertEqual(list_resources(resource_group="media", media_type="movie", db_path=self.db)["total"], 1)
+        self.assertEqual(list_resources(media_type="movie", q="新剧", db_path=self.db)["total"], 0)
+        self.assertEqual(list_resources(media_type="tv", q="新剧", db_path=self.db)["total"], 12)
+
+    def test_unmatched_known_type_and_unknown_are_not_confused_with_collections(self):
+        self.assertEqual(list_resources(media_type="all", db_path=self.db)["total"], 2)
+        movies = list_resources(media_type="movie", resource_group="unrecognized", db_path=self.db)
+        self.assertEqual([item["title"] for item in movies["items"]], ["星际穿越"])
+        self.assertEqual(list_resources(media_type="tv", db_path=self.db)["total"], 0)
+        self.assertEqual(list_resources(media_type="movie", db_path=self.db)["total"], 1)
+        with self.assertRaises(ValueError):
+            list_resources(media_type="series", db_path=self.db)
+
     def test_collection_filters_and_masks_access_code(self):
         result = list_resources(resource_class="collection", tag="周星驰", db_path=self.db)
         self.assertEqual(result["total"], 1)
@@ -49,6 +153,30 @@ class ResourceQueryTests(unittest.TestCase):
         self.assertEqual(item["resource_class"], "collection")
         self.assertEqual(item["url_masked"], "https://123pan.com/s/collection?pwd=****")
         self.assertEqual(item["access_code_masked"], "****")
+
+    def test_detail_keeps_publication_and_channel_with_the_original_message(self):
+        with connect(self.db) as db:
+            for channel, status, received in [
+                ("原频道", "inserted", "2026-12-30T14:57:34+00:00"),
+                ("转发频道", "duplicate", "2026-12-31T01:02:03+00:00"),
+            ]:
+                db.execute("""INSERT INTO ingestion_events(id,event_id,service,channel_name,channel_username,
+                              message_url,published_at,received_at,raw_text,raw_json)
+                              VALUES (?,?,'telegram',?,?,?,?,?,?,?)""",
+                           (status, status, channel, status, f"https://t.me/{status}/1",
+                            "2026-12-30T14:39:39+00:00", received, f"{channel}\n提取码：abcd", '{"private":true}'))
+                db.execute("""INSERT INTO ingestion_links(ingestion_id,source_key,provider,source_type,url,status)
+                              VALUES (?,'115:movie','115','share','local',?)""", (status, status))
+        detail = get_resource(1, self.db)
+        original, = detail["original_messages"]
+        self.assertEqual(original, {
+            "id": "inserted", "service": "telegram", "channel_name": "原频道", "channel_username": "inserted",
+            "message_url": "https://t.me/inserted/1", "published_at": "2026-12-30T14:39:39+00:00",
+            "received_at": "2026-12-30T14:57:34+00:00", "raw_text": "原频道\n提取码：****",
+        })
+        repeat, = detail["repeat_messages"]
+        self.assertEqual((repeat["channel_name"], repeat["channel_username"]), ("转发频道", "duplicate"))
+        self.assertNotIn("original_messages", list_resources(db_path=self.db)["items"][0])
 
     def test_detail_preserves_original_url_for_copy_and_update(self):
         item = get_resource(1, self.db)
@@ -71,6 +199,101 @@ class ResourceQueryTests(unittest.TestCase):
         self.assertEqual(result["summary"]["total"], 2)
         self.assertEqual(result["summary"]["unrecognized"], 1)
         self.assertEqual(result["summary"]["series"], 1)
+
+    def test_group_headers_cover_structured_filters_without_reading_source_bodies(self):
+        # Keep the bound parameters: SQLite's choice of a partial index depends
+        # on the resource class. Replaying only the expanded SQL can hide this.
+        plans = []
+
+        def traced(path):
+            db = connect(path)
+
+            def execute(sql, params=()):
+                if "AS provider_count" in sql:
+                    plans.append([row[3] for row in db.execute("EXPLAIN QUERY PLAN " + sql, params)])
+                return db.execute(sql, params)
+
+            return Mock(wraps=db, execute=execute)
+
+        with patch("backend.resources.connect", traced):
+            for group in ("series", "person"):
+                for filters in ({}, {"provider": "123", "availability": "available", "year": "2024",
+                                     "quality": "1080P", "tag": "电影", "channel": "频道"}):
+                    with self.subTest(group=group, filters=filters):
+                        plans.clear()
+                        list_resources(resource_group=group, aggregate=group, include_resources=False,
+                                       db_path=self.db, **filters)
+                        self.assertEqual(len(plans), 1)
+                        sources = [line for line in plans[0] if line.startswith(("SEARCH s ", "SCAN s "))]
+                        self.assertTrue(sources, plans[0])
+                        if sqlite3.sqlite_version_info >= (3, 35):
+                            self.assertEqual(len(sources), 1, plans[0])
+                        for source in sources:
+                            self.assertIn("COVERING INDEX idx_sources_group_headers", source)
+
+    def test_group_index_tracks_edits_and_keeps_full_totals_on_detail_pages(self):
+        def groups(**kw):
+            return list_resources(resource_group="series", aggregate="series", db_path=self.db, **kw)
+
+        with connect(self.db) as db:
+            db.execute("""INSERT INTO source_records(media_id, source_type, provider, source_key, raw_label,
+                          raw_text, url, file_size, tags_json, availability_status, resource_class, created_at)
+                          SELECT media_id, 'ed2k', '115', 'extra', '副本', '内容', 'local', 123, '["国语"]',
+                                 'available', 'collection', '2026' FROM source_records WHERE id=2""")
+            db.execute("UPDATE source_records SET file_size=456,availability_status='pending' WHERE id=2")
+        header = groups(include_resources=False)["items"][0]
+        self.assertEqual(header["resources"], [])
+        self.assertEqual(header["resource_count"], 2)
+        self.assertEqual(header["summary"]["total_size"], 579)
+        self.assertEqual({p["id"] for p in header["providers"]}, {"123", "ed2k"})
+        self.assertEqual(set(header["tags"]), {"电影", "周星驰", "国语"})
+        self.assertEqual(header["availability_counts"], {"available": 1, "pending": 1, "invalid": 0, "unknown": 0})
+        detail = groups(group_id=header["id"], detail_page=99, detail_size=1)["items"][0]
+        self.assertEqual((detail["page"], detail["pages"], detail["resource_count"]), (2, 2, 2))
+        self.assertEqual(len(detail["resources"]), 1)
+        self.assertEqual(groups(provider="ed2k", tag="国语")["source_total"], 1)
+        update_resource(2, {"resource_class": "other"}, self.db)
+        self.assertEqual(groups()["source_total"], 1)
+        update_resource(2, {"resource_class": "collection", "tags": ["新版"]}, self.db)
+        self.assertEqual(groups(tag="新版")["source_total"], 1)
+        self.assertEqual(groups(tag="电影")["total"], 0)
+
+    def test_global_counts_are_reused_only_for_unfiltered_category_pages(self):
+        initial = list_resources(db_path=self.db)
+        initial["summary"]["total"] = 99
+        calls = []
+
+        def traced(path):
+            db = connect(path)
+            db.set_trace_callback(calls.append)
+            return db
+
+        with patch("backend.resources.connect", traced):
+            all_rows = list_resources(page=99, db_path=self.db)
+            category = list_resources(resource_group="series", db_path=self.db)
+            self.assertEqual((all_rows["total"], all_rows["page"], category["total"]), (2, 1, 1))
+            self.assertFalse(any("SELECT COUNT(*) FROM resources r" in s or "AS available" in s for s in calls))
+            filtered = list_resources(resource_group="series", provider="115", db_path=self.db)
+            self.assertEqual(filtered["total"], 0)
+            self.assertEqual(filtered["summary"]["series"], 1)
+            self.assertEqual(list_resources(provider="115", db_path=self.db)["total"], 1)
+
+    def test_concurrent_write_before_page_snapshot_invalidates_cached_category_total(self):
+        first = list_resources(resource_group="music", db_path=self.db)
+        self.assertEqual(first["total"], 0)
+
+        def write_before_read(path):
+            with connect(path) as writer:
+                writer.execute("UPDATE source_records SET resource_class='music' WHERE source_key='115:movie'")
+            return connect(path)
+
+        # The initial version check saw a cache hit. The connection now sees
+        # a new WAL commit and must not skip the page based on the old zero.
+        with patch("backend.resources.connect", side_effect=write_before_read):
+            result = list_resources(resource_group="music", db_path=self.db)
+        self.assertEqual(result["total"], 1)
+        self.assertEqual(result["summary"]["music"], 1)
+        self.assertEqual([item["resource_class"] for item in result["items"]], ["music"])
 
     def test_cached_summary_and_filters_refresh_after_source_change(self):
         before = list_resources(db_path=self.db)
