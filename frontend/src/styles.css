@@ -3142,14 +3142,8 @@ select:focus-visible {
 }
 
 .shell-brand-mark {
-  display: grid;
-  place-items: center;
-  width: 38px;
-  height: 38px;
-  background: linear-gradient(135deg, rgba(0, 167, 111, 0.25), rgba(208, 135, 0, 0.25));
   border: 1px solid color-mix(in srgb, var(--accent) 40%, transparent);
   border-radius: 10px;
-  color: var(--accent);
   box-shadow: 0 4px 12px rgba(208, 135, 0, 0.15);
 }
 

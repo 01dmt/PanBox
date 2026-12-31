@@ -41,9 +41,7 @@ export default function ShellHeader({
     <header className="shell-header" aria-label="全局导航">
       <div className="shell-header-inner">
         <button type="button" className="shell-brand" onClick={() => onChange("dashboard")} aria-label="返回仪表盘">
-          <span className="shell-brand-mark">
-            <Film size={22} strokeWidth={2.2} />
-          </span>
+          <img className="shell-brand-mark" src="/favicon.svg" width="38" height="38" alt="" />
           <div className="shell-brand-text">
             <span className="shell-brand-name">PanBox</span>
             <span className="shell-brand-tagline">影视资料与分享社区</span>
